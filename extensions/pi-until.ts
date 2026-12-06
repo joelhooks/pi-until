@@ -1256,7 +1256,7 @@ export default function piUntil(
       "Call until action=cancel when recurring work should stop without success. Do not continue an expired or failed recurrence unless the user asks.",
       "Reading a finished watch with status or cancel drops only that watch's queued terminal wake. list does not consume wakes, and already dispatched wakes still settle normally.",
       "After Pi restarts, run until action=list before re-arming anything. Watches from a graceful quit or terminal hangup come back on their own when the same session reopens. A targeted successor lists handoff-pending ids separately; wait for adoption instead of re-arming them by hand and creating duplicates.",
-      "Use a durable workload scheduler instead when work must survive a crash, session replacement, a new or forked session, or reboot.",
+      "Use a durable scheduler instead when work must survive a crash, session replacement, a new or forked session, or reboot. If host_watch (shell, ssh and cadence checks on systemd timers) or watch_arm (HTTP and peon checks) is in your tool list, use it, and pass fromUntil to move a live watch there.",
     ],
     promptSnippet:
       "Watch a shell predicate or schedule serialized work in this live Pi session; status or cancel consumes a finished watch's queued wake",
