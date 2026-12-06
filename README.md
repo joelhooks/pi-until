@@ -24,7 +24,7 @@ into a session-owned watch that leaves Pi free for other work.
 | --- | --- |
 | Resume when a cheap fact becomes true | `action: "start"` |
 | Ask the same agent to do work on a fixed cadence with ±10% jitter and a stable per-watch phase | `action: "repeat"` |
-| Survive Pi exit, session replacement, or reboot | Use a durable workload scheduler instead |
+| Survive Pi exit, session replacement, or reboot | Use a durable scheduler instead, such as `host_watch` or `watch_arm` from [peons](https://github.com/joelhooks/peons) when installed; both take `fromUntil` to move a live watch |
 
 A shell condition is a predicate, not a job. If the command changes the system, it does not belong in `pi-until`.
 
