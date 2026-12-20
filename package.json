@@ -38,7 +38,7 @@
     "pack:dry": "npm pack --dry-run"
   },
   "dependencies": {
-    "xstate": "5.32.5"
+    "xstate": "6.0.0-beta.8"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "0.87.1",

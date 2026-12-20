@@ -34,7 +34,7 @@ Pi `0.84.2` supports this boundary through `session_shutdown`, `session_start`, 
 
 ## Two machines
 
-Each watch is an XState v5 actor. It owns cadence, gate checks, pending delivery, settlement, completion, expiry, cancellation, and typed terminal failure.
+Each watch is an XState 6 actor. It owns cadence, gate checks, pending delivery, settlement, completion, expiry, cancellation, and typed terminal failure.
 
 One session XState actor owns all `pi-until` delivery. It:
 
