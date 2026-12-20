@@ -22,6 +22,8 @@ Node is `24.18.0` or newer. Maintainers and CI use npm `11.16.0` (the `packageMa
 - `src/jitter.ts` owns the injectable jitter source. It maps a key to a stable value, so a resumed watch recomputes its due time without persisting it.
 - `src/machine.ts` owns the XState 6 shell and recurring watch lifecycle.
 - `src/machine-watch.ts` owns machine-watch definitions (data only: states, sensors, one timer per state, `wake`/`notify` entry actions), their boundary parsing, and the pure `step()` built on XState 6 `transition()`. It never starts an actor, runs a sensor, or schedules a timer. Not wired into the tool yet.
+- `src/machine-runner.ts` owns one out-of-Pi machine-watch tick: load the definition and `until-machine.json`, run due sensors through `check.ts`, call `step()`, write state atomically, and return printable lines and the exit code. Output holds state names and definition text only, never sensor commands or output.
+- `src/until-machine-cli.ts` and `bin/until-machine.mjs` own the `until-machine` command (`step`, `status`, `validate`). The launcher strips this package's own `.ts` files when installed under `node_modules`. Durability comes from the scheduler that calls it (host_watch), never from the runner.
 - `src/follow-up.ts` owns the XState 6 session delivery queue, message acknowledgement, settlement, deduplication, and stale-work rejection.
 - `src/packet.ts` owns recurring Markdown wake and expiry packets.
 - `src/check.ts` owns bounded shell execution and process-group termination.
@@ -54,7 +56,8 @@ Node is `24.18.0` or newer. Maintainers and CI use npm `11.16.0` (the `packageMa
 - `prepareArguments` may repair only known bridge encodings before normal schema validation; malformed values must still fail validation.
 - Only `wake=agent` calls `pi.sendMessage(..., { triggerTurn: true })`.
 - Never persist or publish secrets from commands or output.
-- Do not add a daemon, scheduler, or reboot durability without a separate design decision.
+- Do not add a daemon, scheduler, or reboot durability without a separate design decision. `until-machine` is a one-tick command; an external scheduler owns its cadence and durability (Joel, 2026-12-19: "pi-until should have an xstate 6 machine option").
+- `until-machine step` exits 0 only on a transition with entry actions or the first tick in a final state, persists before printing, and refuses corrupt or foreign state instead of restarting.
 
 ## Agent-facing contract
 

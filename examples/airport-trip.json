@@ -1,0 +1,63 @@
+{
+  "id": "airport-trip",
+  "initial": "home",
+  "sensors": {
+    "left-home": {
+      "condition": "test -f \"$HOME/.trip/left-home\"",
+      "intervalSeconds": 60
+    },
+    "at-airport": {
+      "condition": "test -f \"$HOME/.trip/at-airport\"",
+      "intervalSeconds": 60
+    },
+    "landed": {
+      "condition": "test -f \"$HOME/.trip/landed\"",
+      "intervalSeconds": 120
+    },
+    "arrived": {
+      "condition": "test -f \"$HOME/.trip/arrived\"",
+      "intervalSeconds": 300
+    }
+  },
+  "states": {
+    "home": {
+      "entry": [{ "notify": "Trip watch armed" }],
+      "on": { "left-home": "left-home" },
+      "progress": "Home"
+    },
+    "left-home": {
+      "after": { "seconds": 10800, "target": "running-late" },
+      "entry": [{ "notify": "Left home" }],
+      "on": { "at-airport": "at-airport" },
+      "progress": "On the way to the airport"
+    },
+    "running-late": {
+      "entry": [
+        { "wake": "Left home three hours ago and not at the airport yet." }
+      ],
+      "on": { "at-airport": "at-airport" },
+      "progress": "Running late"
+    },
+    "at-airport": {
+      "entry": [{ "notify": "At the airport" }],
+      "on": { "landed": "landed" },
+      "progress": "Through security"
+    },
+    "landed": {
+      "after": { "seconds": 7200, "target": "overdue" },
+      "entry": [{ "notify": "Landed" }],
+      "on": { "arrived": "arrived" },
+      "progress": "Landed"
+    },
+    "overdue": {
+      "entry": [{ "wake": "Landed two hours ago and not arrived. Check in." }],
+      "on": { "arrived": "arrived" },
+      "progress": "Overdue"
+    },
+    "arrived": {
+      "entry": [{ "notify": "Arrived. Trip watch done." }],
+      "final": true,
+      "progress": "Arrived"
+    }
+  }
+}
