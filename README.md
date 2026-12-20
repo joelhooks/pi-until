@@ -25,6 +25,7 @@ into a session-owned watch that leaves Pi free for other work.
 | Resume when a cheap fact becomes true | `action: "start"` |
 | Ask the same agent to do work on a fixed cadence with ±10% jitter and a stable per-watch phase | `action: "repeat"` |
 | Survive Pi exit, session replacement, or reboot | Use a durable scheduler instead, such as `host_watch` or `watch_arm` from [peons](https://github.com/joelhooks/peons) when installed; both take `fromUntil` to move a live watch |
+| Follow a multi-step plan (a trip, a rollout) that must survive a crash | `until-machine step` under `host_watch`; see [Durable machine watches](#durable-machine-watches-with-host_watch) |
 
 A shell condition is a predicate, not a job. If the command changes the system, it does not belong in `pi-until`.
 
@@ -215,6 +216,72 @@ The extension appends one JSON line per event to `~/.pi/agent/pi-until/events.js
 - `PI_UNTIL_TELEMETRY_FILE=/path/events.jsonl` moves it.
 - `/until-stats` prints counts by status and wake mode, median attempts and duration, and reload suspend/resume counts.
 - `/until-resume` resumes watches from the newest suspension entry when automatic restart recovery did not apply.
+
+## Durable machine watches with host_watch
+
+A machine watch is a JSON definition: states, sensors (shell conditions with an interval), one `after` timer per state, and `wake` or `notify` entry actions. `src/machine-watch.ts` parses and steps it. The `until-machine` command runs it one tick per call, so a durable scheduler such as `host_watch` can own the cadence. Nothing in Pi has to stay alive; a crash, restart or reboot loses at most one tick.
+
+```text
+until-machine step --def <file.json> [--state-dir <dir>] [--check-timeout <seconds>]
+until-machine status [--state-dir <dir>]
+until-machine validate --def <file.json>
+```
+
+`--state-dir` defaults to `$HOSTWATCH_STATE_DIR`. The runner keeps its state in `until-machine.json` there, beside host_watch's own files.
+
+One `step` call:
+
+1. Loads the definition and the saved snapshot. No snapshot means the initial state, and its entry actions run. A corrupt state file or one from a different definition `id` is refused; the runner never quietly restarts a trip from `home`.
+2. Fires any `after` timer whose deadline has passed, at its deadline.
+3. Runs the current state's sensors whose interval is due (within 10%, so an early timer tick does not skip a cycle), in parallel, through pi-until's bounded shell runner. `--check-timeout` defaults to 30 seconds, as in the `until` tool; a timed-out sensor kills its process group and counts as not passed.
+4. Steps the interpreter and writes the new state atomically (temp file, fsync, rename) before printing anything.
+5. Prints one line per entry action, then the state:
+
+```text
+NOTIFY: At the airport
+STATE: at-airport (Through security)
+```
+
+Exit codes:
+
+| Exit | When |
+| --- | --- |
+| 0 | This tick entered a state with entry actions, or first reached a final state (prints `DONE`) |
+| 1 | Nothing to report: no transition, a transition into a state without entry actions, or any tick after `DONE` |
+| 2 | Refused: bad arguments, bad definition, unreadable or foreign state |
+
+Output carries state names and the definition's own text only. Sensor commands, their stdout and their stderr never reach it, because host_watch mails the output. Keep secrets out of `wake`, `notify` and `progress` text.
+
+Validate first, then arm. `examples/airport-trip.json` is the trip; its sensors test marker files under `~/.trip/`, so swap in real checks (or `touch` the markers) before you fly.
+
+```bash
+until-machine validate --def ~/Code/joelhooks/pi-until/examples/airport-trip.json
+```
+
+The `host_watch` arm call:
+
+```json
+{
+  "action": "arm",
+  "id": "airport-trip",
+  "label": "Airport trip",
+  "summary": "Airport trip: state changed",
+  "message": "The airport trip machine moved. The evidence lines say where Joel is.",
+  "condition": "until-machine step --def /home/joel/Code/joelhooks/pi-until/examples/airport-trip.json",
+  "fire": "success",
+  "dedupe": false,
+  "kind": "repeat",
+  "intervalSeconds": 60,
+  "checkTimeoutSeconds": 60,
+  "timeoutSeconds": 259200
+}
+```
+
+With `fire: "success"` host_watch mails only when `step` exits 0, and `dedupe: false` lets two transitions in a row with the same output both go out. Each transition then arrives as Rat King mail to the watch's owner, with the printed lines as its evidence. `intervalSeconds` is the shortest sensor interval; host_watch accepts 60 seconds or more and only intervals that divide an hour or a day, so round a shorter sensor interval up to 60. Sensors run in parallel, so keep `checkTimeoutSeconds` above `--check-timeout` plus a few seconds. Check progress with `until-machine status --state-dir ~/.local/state/host-watch/airport-trip`.
+
+`until-machine` must be on the PATH host_watch gives its checks. From a checkout, `npm install && npm link` puts it there; otherwise use `node /home/joel/Code/joelhooks/pi-until/bin/until-machine.mjs step --def …` as the condition. It needs `typebox`, which a checkout's `npm install` provides; an npm-installed copy without it prints one `ERROR:` line and exits 2.
+
+host_watch serializes ticks for one watch, so two `step` calls never share a state dir. Run it under host_watch or by hand, never both at once on one state dir.
 
 ## Safety
 

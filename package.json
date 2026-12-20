@@ -21,7 +21,12 @@
     "type": "git",
     "url": "git+https://github.com/joelhooks/pi-until.git"
   },
+  "bin": {
+    "until-machine": "bin/until-machine.mjs"
+  },
   "files": [
+    "bin",
+    "examples",
     "extensions",
     "src",
     "README.md",
