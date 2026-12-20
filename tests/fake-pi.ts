@@ -297,6 +297,7 @@ export const loadExtension = (
     handoff: options.handoff ?? false,
     compactionGraceMs: options.compactionGraceMs,
     followUpDispatchAckMs: options.followUpDispatchAckMs,
+    runCheck: options.runCheck,
     telemetry: options.telemetry ?? {
       enabled: true,
       filePath: "memory",

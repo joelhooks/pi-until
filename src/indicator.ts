@@ -21,11 +21,13 @@ export interface WatchDisplay {
   readonly deliveries: number;
   readonly id: string;
   readonly intervalMs: number;
-  readonly kind: "until" | "recurring";
+  readonly kind: "until" | "recurring" | "machine";
   readonly label: string;
   readonly missedTicks: number;
   readonly nextDueAt: number;
   readonly phase?: WatchPhase;
+  /** A machine watch's current state progress label. */
+  readonly progress?: string;
   readonly startedAt: number;
   readonly status: WatchDisplayStatus;
   readonly wake: "agent" | "notify";
@@ -118,11 +120,26 @@ function bottomBorder(content: string, width: number, theme: Theme): string {
   );
 }
 
+function activityText(watch: WatchDisplay): string {
+  if (watch.kind === "recurring") {
+    return `${watch.deliveries} ${watch.deliveries === 1 ? "wake" : "wakes"}${watch.missedTicks > 0 ? ` · ${watch.missedTicks} missed` : ""}`;
+  }
+  const checks = `${watch.attempts} ${watch.attempts === 1 ? "check" : "checks"}`;
+  return watch.kind === "machine" && watch.progress !== undefined
+    ? `${watch.progress} · ${checks}`
+    : checks;
+}
+
+function panelActivityText(watch: WatchDisplay): string {
+  if (watch.kind === "recurring") {
+    return `${watch.deliveries} wakes · ${watch.missedTicks} missed`;
+  }
+  if (watch.kind === "machine") return activityText(watch);
+  return `${watch.attempts} checks · wakes ${watch.wake}`;
+}
+
 function watchMetrics(watch: WatchDisplay, now: number, theme: Theme): string {
-  const activity =
-    watch.kind === "recurring"
-      ? `${watch.deliveries} ${watch.deliveries === 1 ? "wake" : "wakes"}${watch.missedTicks > 0 ? ` · ${watch.missedTicks} missed` : ""}`
-      : `${watch.attempts} ${watch.attempts === 1 ? "check" : "checks"}`;
+  const activity = activityText(watch);
   const parts = [
     statusText(watch, now),
     `${formatDuration(now - watch.startedAt)} elapsed`,
@@ -149,7 +166,7 @@ export function renderWatchIndicator(
     const body = `${statusIcon(watch, now, theme)} ${watchMetrics(watch, now, theme)}`;
     const footer = theme.fg(
       "dim",
-      `${watch.id} · ${watch.kind === "recurring" ? "recurring" : `wakes ${watch.wake}`} · /until-list`
+      `${watch.id} · ${watch.kind === "until" ? `wakes ${watch.wake}` : watch.kind} · /until-list`
     );
     return [
       topBorder(title, width, theme),
@@ -221,7 +238,7 @@ export function renderWatchPanel(
         row(
           theme.fg(
             "dim",
-            `${watch.id} · ${watch.kind} · ${statusText(watch, now)} · ${formatDuration(now - watch.startedAt)} elapsed · ${watch.kind === "recurring" ? `${watch.deliveries} wakes · ${watch.missedTicks} missed` : `${watch.attempts} checks · wakes ${watch.wake}`}`
+            `${watch.id} · ${watch.kind} · ${statusText(watch, now)} · ${formatDuration(now - watch.startedAt)} elapsed · ${panelActivityText(watch)}`
           ),
           width,
           theme

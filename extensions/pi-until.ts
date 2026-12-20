@@ -27,6 +27,7 @@ import type {
 import { planCompletion } from "../src/completion.ts";
 import {
   advanceAfterTick,
+  conditionTextOf,
   gateOf,
   dueAt,
   initialFacts,
@@ -73,9 +74,15 @@ import { renderWatchIndicator, renderWatchPanel } from "../src/indicator.ts";
 import type { WatchDisplay, WatchPhase } from "../src/indicator.ts";
 import { systemJitter } from "../src/jitter.ts";
 import type { UntilJitter } from "../src/jitter.ts";
+import { progressOf } from "../src/machine-sensing.ts";
 import { createWatchMachine } from "../src/machine.ts";
-import type { WatchTerminalState } from "../src/machine.ts";
+import type {
+  MachineActionEmitted,
+  RunUntilCheck,
+  WatchTerminalState,
+} from "../src/machine.ts";
 import {
+  renderMachineWakePacket,
   renderRecurringExpiredPacket,
   renderRecurringWakePacket,
 } from "../src/packet.ts";
@@ -126,6 +133,12 @@ export const WATCHES_EVENT = "pi-until:watches";
 export const FOLLOW_UP_REQUEST_EVENT = "pi-until:follow-up";
 const PANEL_PAGE_SIZE = 6;
 const INDICATOR_REFRESH_MS = 1_000;
+/** State entries a machine receipt carries; the snapshot keeps up to 64. */
+const MACHINE_RECEIPT_HISTORY = 5;
+const MACHINE_WAKE_TYPE = "pi-until-machine";
+
+/** Every queued wake of one machine watch shares this dedupe prefix. */
+const machineWakePrefix = (id: string) => `terminal:${id}:machine:`;
 
 type ReceiptStatus =
   | "running"
@@ -169,6 +182,8 @@ export interface PiUntilOptions {
   readonly compactionGraceMs?: number;
   readonly followUpDispatchAckMs?: number;
   readonly jitter?: UntilJitter;
+  /** Check port for tests. Defaults to the bounded shell runner. */
+  readonly runCheck?: RunUntilCheck;
   readonly handoff?: HandoffOptions | false;
   readonly telemetry?: TelemetrySink;
 }
@@ -188,14 +203,47 @@ export interface WatchReceipt {
   readonly lastCheckKilled?: boolean;
   readonly lastCheckedAt?: string;
   readonly lastExitCode?: number;
+  /** Machine watches only: the newest state entries, oldest first. */
+  readonly machineHistory?: readonly MachineHistoryLine[];
   readonly missedTicks: number;
   readonly nextDueAt?: string;
+  /** Machine watches only: the current state's progress label. */
+  readonly progress?: string;
   readonly quickRef?: string;
   readonly reloads: number;
   readonly startedAt: string;
+  /** Machine watches only: the current state. */
+  readonly state?: string;
   readonly status: ReceiptStatus;
   readonly wake: "agent" | "notify";
 }
+
+export interface MachineHistoryLine {
+  readonly enteredAt: string;
+  readonly state: string;
+  readonly via: string;
+}
+
+const machineView = (
+  definition: WatchDefinition,
+  facts: WatchActorInput["facts"]
+) => {
+  if (definition.kind !== "machine") return {};
+  const current = progressOf(definition, facts);
+  if (current === undefined) return {};
+  const history = (facts.machine?.snapshot.history ?? [])
+    .slice(-MACHINE_RECEIPT_HISTORY)
+    .map((entry) => ({
+      enteredAt: new Date(entry.enteredAt).toISOString(),
+      state: entry.state,
+      via: entry.via.kind === "sensor" ? entry.via.sensor : entry.via.kind,
+    }));
+  return {
+    machineHistory: history,
+    progress: current.progress,
+    state: current.state,
+  };
+};
 
 const sessionId = (ctx: ExtensionContext | undefined) =>
   ctx?.sessionManager.getSessionId() ?? "unknown";
@@ -288,13 +336,18 @@ function toReceipt(record: WatchRecord, jitter: UntilJitter): WatchReceipt {
     startedAt: new Date(facts.startedAt).toISOString(),
     status,
     wake: wakeOf(definition),
+    ...machineView(definition, facts),
   };
 }
 
 function watchPhase(record: WatchRecord): WatchPhase | undefined {
   if (receiptStatus(record) !== "running") return undefined;
   const snapshot = record.actor.getSnapshot();
-  if (snapshot.matches({ active: "checking" })) return "checking";
+  if (
+    snapshot.matches({ active: "checking" }) ||
+    snapshot.matches({ active: "sensing" })
+  )
+    return "checking";
   if (snapshot.matches({ active: "duePending" })) return "duePending";
   if (snapshot.matches({ active: "awaitingSettlement" })) {
     return "awaitingSettlement";
@@ -317,6 +370,7 @@ function toWatchDisplay(
     missedTicks: facts.missedTicks,
     nextDueAt: dueAt(definition, facts, jitter),
     phase: watchPhase(record),
+    progress: machineView(definition, facts).progress,
     startedAt: facts.startedAt,
     status: receiptStatus(record),
     wake: wakeOf(definition),
@@ -334,6 +388,7 @@ function displayFromReceipt(receipt: WatchReceipt): WatchDisplay {
     missedTicks: receipt.missedTicks,
     nextDueAt:
       receipt.nextDueAt === undefined ? 0 : Date.parse(receipt.nextDueAt),
+    progress: receipt.progress,
     startedAt: Date.parse(receipt.startedAt),
     status: receipt.status,
     wake: receipt.wake,
@@ -345,7 +400,7 @@ function listText(receipts: readonly WatchReceipt[]): string {
   return receipts
     .map(
       (receipt) =>
-        `${receipt.id}\t${receipt.status}\t${receipt.label}\tattempts=${receipt.attempts}`
+        `${receipt.id}\t${receipt.status}\t${receipt.label}\tattempts=${receipt.attempts}${receipt.state === undefined ? "" : `\tstate=${receipt.state} (${receipt.progress ?? receipt.state})`}`
     )
     .join("\n");
 }
@@ -379,6 +434,26 @@ function receiptText(receipt: WatchReceipt): string {
     if (receipt.expiresAt !== undefined)
       lines.push(`Expires: ${receipt.expiresAt}`);
   }
+  if (receipt.kind === "machine") {
+    if (receipt.state !== undefined) {
+      lines.push(
+        `State: ${receipt.state} (${receipt.progress ?? receipt.state})`
+      );
+    }
+    if (receipt.nextDueAt !== undefined)
+      lines.push(`Next check: ${receipt.nextDueAt}`);
+    if (receipt.expiresAt !== undefined)
+      lines.push(`Expires: ${receipt.expiresAt}`);
+    const history = receipt.machineHistory ?? [];
+    if (history.length > 0) {
+      lines.push(
+        "History:",
+        ...history.map(
+          (entry) => `- ${entry.enteredAt} ${entry.state} (via ${entry.via})`
+        )
+      );
+    }
+  }
   if (receipt.reloads > 0) lines.push(`Survived reloads: ${receipt.reloads}`);
   if (receipt.lastExitCode !== undefined) {
     lines.push(`Last exit code: ${receipt.lastExitCode}`);
@@ -387,6 +462,32 @@ function receiptText(receipt: WatchReceipt): string {
     lines.push("Last check was terminated.");
   if (receipt.defect !== undefined) lines.push(`Failure: ${receipt.defect}`);
   return lines.join("\n");
+}
+
+const checkTimeoutMsOf = (definition: WatchDefinition): number =>
+  definition.kind === "machine"
+    ? definition.checkTimeoutMs
+    : (gateOf(definition)?.checkTimeoutMs ?? 0);
+
+function startTimingText(
+  definition: WatchDefinition,
+  receipt: WatchReceipt
+): string {
+  if (definition.kind === "machine") {
+    const where =
+      receipt.status === "running"
+        ? `It is in state ${receipt.state ?? "unknown"} (${receipt.progress ?? "no progress label"}); only that state's sensors run, each on its own interval.`
+        : `It finished at once: ${receipt.status} in state ${receipt.state ?? "unknown"}.`;
+    const until =
+      receipt.expiresAt === undefined
+        ? ""
+        : ` It expires at ${receipt.expiresAt}.`;
+    return `${where}${until} A crash or reboot ends it; /reload and a graceful quit keep it. To outlive a crash, run the same definition with until-machine under host_watch.`;
+  }
+  const every = definition.jitter === false ? "every" : "about every";
+  return definition.kind === "until"
+    ? `It will check immediately, then ${every} ${definition.intervalMs / 1_000}s.`
+    : `Its first wake is ${definition.first === "now" ? "after this turn" : receipt.nextDueAt}, then ${every} ${definition.intervalMs / 1_000}s until ${receipt.expiresAt}.`;
 }
 
 export default function piUntil(
@@ -414,7 +515,11 @@ export default function piUntil(
   const showWidget = process.env.PI_UNTIL_WIDGET !== "0";
   const shellRunner = createShellConditionRunner();
   const jitter = options.jitter ?? systemJitter;
-  const machine = createWatchMachine(shellRunner.run, clock, jitter);
+  const machine = createWatchMachine(
+    options.runCheck ?? shellRunner.run,
+    clock,
+    jitter
+  );
   const telemetry =
     options.telemetry ??
     createTelemetrySink({
@@ -551,7 +656,8 @@ export default function piUntil(
     followUps.send({ dedupeKey: `recurring:${facts.id}`, type: "DROP" });
     refreshIndicator();
 
-    const conditionHash = hashCondition(gateOf(definition)?.command ?? "");
+    const conditionHash = hashCondition(conditionTextOf(definition));
+    if (receipt.status === "cancelled") dropMachineWakes(facts.id);
     void track(sessionId(currentContext), {
       attempts: receipt.attempts,
       conditionHash,
@@ -593,6 +699,24 @@ export default function piUntil(
       return;
     }
 
+    if (definition.kind === "machine") {
+      // A final state's own entry actions already woke or notified.
+      if (receipt.status === "expired") {
+        enqueueTerminalFollowUp(
+          receipt,
+          MACHINE_WAKE_TYPE,
+          `The machine watch expired before reaching a final state. It is no longer running; do not re-arm it unless the user asks.\n\n${receiptText(receipt)}`
+        );
+      } else if (receipt.status === "failed") {
+        enqueueTerminalFollowUp(
+          receipt,
+          MACHINE_WAKE_TYPE,
+          `The machine watch failed. Inspect this receipt before deciding what to do.\n\n${receiptText(receipt)}`
+        );
+      }
+      return;
+    }
+
     if (
       receipt.status !== "succeeded" &&
       receipt.status !== "timedOut" &&
@@ -613,6 +737,61 @@ export default function piUntil(
         plan.level
       );
     }
+  };
+
+  /** Cancellation drops a machine's queued wakes; dispatched wakes still settle. */
+  const dropMachineWakes = (id: string) => {
+    const prefix = machineWakePrefix(id);
+    for (const request of followUps.getSnapshot().context.queue) {
+      if (request.dedupeKey.startsWith(prefix)) {
+        followUps.send({ dedupeKey: request.dedupeKey, type: "DROP" });
+      }
+    }
+  };
+
+  /**
+   * Route one entry action of a machine watch. `wake` joins the session
+   * arbiter as a terminal-style request, so it gets the compaction hold,
+   * dedupe, settlement, and quit carry-over. `notify` only notifies.
+   */
+  const routeMachineAction = (
+    definition: WatchDefinition,
+    { action, watchId }: MachineActionEmitted
+  ) => {
+    if (shuttingDown || definition.kind !== "machine") return;
+    const state = definition.machine.states[action.state];
+    const progress = state?.progress ?? action.state;
+    if (action.kind === "notify") {
+      currentContext?.ui.notify(`${definition.label}: ${action.text}`, "info");
+      return;
+    }
+    const details = {
+      enteredAt: new Date(action.at).toISOString(),
+      id: watchId,
+      kind: "machine",
+      label: definition.label,
+      progress,
+      state: action.state,
+    };
+    followUps.send({
+      request: {
+        content: renderMachineWakePacket(action.text, {
+          enteredAt: action.at,
+          final: state?.final === true,
+          id: watchId,
+          label: definition.label,
+          progress,
+          state: action.state,
+        }),
+        customType: MACHINE_WAKE_TYPE,
+        dedupeKey: `${machineWakePrefix(watchId)}${action.key}`,
+        details,
+        id: randomUUID(),
+        kind: "terminal",
+        watchId,
+      },
+      type: "ENQUEUE",
+    });
   };
 
   const dispatchFollowUp = (request: FollowUpRequest) => {
@@ -877,11 +1056,9 @@ export default function piUntil(
       snapshot:
         definition.kind === "recurring" ? definition.snapshot : undefined,
     });
-    const gate = gateOf(definition);
-    const conditionHash = hashCondition(gate?.command ?? "");
     void track(sessionId(ctx), {
-      checkTimeoutMs: gate?.checkTimeoutMs ?? 0,
-      conditionHash,
+      checkTimeoutMs: checkTimeoutMsOf(definition),
+      conditionHash: hashCondition(conditionTextOf(definition)),
       event: "started",
       id,
       intervalMs: definition.intervalMs,
@@ -913,11 +1090,9 @@ export default function piUntil(
       resumed += 1;
       const input = resumeInput(watch);
       runWatch(input);
-      const gate = gateOf(input.definition);
-      const conditionHash = hashCondition(gate?.command ?? "");
       void track(sessionId(ctx), {
-        checkTimeoutMs: gate?.checkTimeoutMs ?? 0,
-        conditionHash,
+        checkTimeoutMs: checkTimeoutMsOf(input.definition),
+        conditionHash: hashCondition(conditionTextOf(input.definition)),
         event: "started",
         id: input.facts.id,
         intervalMs: input.definition.intervalMs,
@@ -1042,6 +1217,10 @@ export default function piUntil(
     const actor = createActor(machine, { clock, input });
     const record: WatchRecord = { actor };
     watches.set(input.facts.id, record);
+    // Subscribe before start: a machine's first step emits at start.
+    actor.on("machine.action", (event) =>
+      routeMachineAction(input.definition, event)
+    );
 
     actor.subscribe({
       error() {
@@ -1146,7 +1325,7 @@ export default function piUntil(
 
   pi.registerTool({
     description:
-      "Start session-scoped shell-condition watches or recurring agent follow-ups. One session arbiter serializes every pi-until wake and holds wakes while Pi compacts. Recurrences use fixed cadence with ±10% jitter and a stable per-watch phase, immutable task snapshots, and explicit completion. Watches come back after /reload or after Pi quits and reopens the same session, including terminal hangup. list shows handoff-pending inventory separately; do not re-arm it. Reading a finished watch with status or cancel drops its queued wake, never an already dispatched wake.",
+      "Start session-scoped shell-condition watches, recurring agent follow-ups, or state-machine watches (action=machine: named states, shell sensors, per-state timeouts; e.g. an airport trip from home to landed to arrived). One session arbiter serializes every pi-until wake and holds wakes while Pi compacts. Recurrences use fixed cadence with ±10% jitter and a stable per-watch phase, immutable task snapshots, and explicit completion. Watches come back after /reload or after Pi quits and reopens the same session, including terminal hangup. list shows handoff-pending inventory separately; do not re-arm it. Reading a finished watch with status or cancel drops its queued wake, never an already dispatched wake.",
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       currentContext = ctx;
       const command = parseCommand(params, ctx);
@@ -1155,15 +1334,15 @@ export default function piUntil(
         event: "action",
         source: "tool",
       });
-      if (command.action === "start" || command.action === "repeat") {
+      if (
+        command.action === "start" ||
+        command.action === "repeat" ||
+        command.action === "machine"
+      ) {
         const record = startWatch(command, ctx);
         const receipt = toReceipt(record, jitter);
         const { definition } = record.actor.getSnapshot().context;
-        const every = definition.jitter === false ? "every" : "about every";
-        const timing =
-          definition.kind === "until"
-            ? `It will check immediately, then ${every} ${definition.intervalMs / 1_000}s.`
-            : `Its first wake is ${definition.first === "now" ? "after this turn" : receipt.nextDueAt}, then ${every} ${definition.intervalMs / 1_000}s until ${receipt.expiresAt}.`;
+        const timing = startTimingText(definition, receipt);
         return {
           content: [
             {
@@ -1257,6 +1436,7 @@ export default function piUntil(
       "Call until action=cancel when recurring work should stop without success. Do not continue an expired or failed recurrence unless the user asks.",
       "Reading a finished watch with status or cancel drops only that watch's queued terminal wake. list does not consume wakes, and already dispatched wakes still settle normally.",
       "After Pi restarts, run until action=list before re-arming anything. Watches from a graceful quit or terminal hangup come back on their own when the same session reopens. A targeted successor lists handoff-pending ids separately; wait for adoption instead of re-arming them by hand and creating duplicates.",
+      "Use until action=machine when a sequence of facts matters, with a deadline between steps (left home, at the airport, landed, arrived). Only the current state's sensors run; wake entry actions start a turn, notify actions only notify, and a final state completes the watch. A crash or reboot ends it; to outlive one, run the same definition with the until-machine command under host_watch.",
       "Use a durable scheduler instead when work must survive a crash, session replacement, a new or forked session, or reboot. If host_watch (shell, ssh and cadence checks on systemd timers) or watch_arm (HTTP and peon checks) is in your tool list, use it, and pass fromUntil to move a live watch there.",
     ],
     promptSnippet:

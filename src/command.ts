@@ -11,10 +11,13 @@ import { Value } from "typebox/value";
 import { contextRefSchema } from "./domain.ts";
 import type {
   FollowUpSnapshot,
+  MachineDefinition,
   RecurringDefinition,
   ShellGate,
   UntilDefinition,
 } from "./domain.ts";
+import { shortestIntervalMs } from "./machine-sensing.ts";
+import { parseMachineWatchDef } from "./machine-watch.ts";
 
 const DEFAULT_INTERVAL_SECONDS = 30;
 const DEFAULT_CHECK_TIMEOUT_SECONDS = 30;
@@ -28,6 +31,7 @@ export const untilParameters = Type.Object(
       "status",
       "complete",
       "cancel",
+      "machine",
     ] as const),
     checkTimeoutSeconds: Type.Optional(
       Type.Number({
@@ -49,6 +53,16 @@ export const untilParameters = Type.Object(
         description:
           "Working directory for the shell gate. Defaults to Pi's current directory.",
       })
+    ),
+    definition: Type.Optional(
+      Type.Object(
+        {},
+        {
+          additionalProperties: true,
+          description:
+            "For machine: { id, initial, sensors: { name: { condition, intervalSeconds } }, states: { name: { on?: { sensor: state }, after?: { seconds, target }, entry?: [{ wake } | { notify }], progress?, final?: true } } }. At least one final state. Sensors are side-effect-free shell conditions; only the current state's sensors run.",
+        }
+      )
     ),
     id: Type.Optional(
       Type.String({
@@ -101,6 +115,7 @@ const bridgeArgumentsSchema = Type.Object(
     contextRefs: Type.Optional(
       Type.Union([Type.Array(contextRefSchema), Type.String()])
     ),
+    definition: Type.Optional(Type.Unknown()),
     immediate: Type.Optional(Type.Union([Type.Boolean(), Type.String()])),
     jitter: Type.Optional(Type.Union([Type.Boolean(), Type.String()])),
     intervalSeconds: Type.Optional(Type.Union([Type.Number(), Type.String()])),
@@ -140,6 +155,16 @@ export const prepareUntilArguments: PrepareUntilArguments = (input) => {
   if (prepared.immediate === "false") prepared.immediate = false;
   if (prepared.jitter === "true") prepared.jitter = true;
   if (prepared.jitter === "false") prepared.jitter = false;
+  if (Value.Check(stringSchema, prepared.definition)) {
+    try {
+      const parsed: unknown = JSON.parse(prepared.definition);
+      if (typeof parsed === "object" && parsed !== null) {
+        prepared.definition = parsed;
+      }
+    } catch {
+      // Leave malformed JSON intact so normal schema validation reports it.
+    }
+  }
   if (Value.Check(stringSchema, prepared.contextRefs)) {
     try {
       const parsed: unknown = JSON.parse(prepared.contextRefs);
@@ -173,6 +198,11 @@ export type UntilCommand =
       readonly definition: RecurringDefinition;
       readonly startedAt: number;
     }
+  | {
+      readonly action: "machine";
+      readonly definition: MachineDefinition;
+      readonly startedAt: number;
+    }
   | { readonly action: "list" }
   | { readonly action: "status"; readonly id: string }
   | { readonly action: "complete"; readonly id: string }
@@ -180,7 +210,7 @@ export type UntilCommand =
 
 export type StartWatchCommand = Extract<
   UntilCommand,
-  { action: "start" | "repeat" }
+  { action: "start" | "repeat" | "machine" }
 >;
 
 const expandPath = (value: string): string => {
@@ -305,6 +335,51 @@ const recurringCommandFrom = (
   return { action: "repeat", definition, startedAt: context.startedAt };
 };
 
+const MACHINE_ONLY = [
+  "condition",
+  "instruction",
+  "quickRef",
+  "contextRefs",
+  "immediate",
+  "intervalSeconds",
+  "jitter",
+  "wake",
+] as const;
+
+const machineCommandFrom = (
+  params: UntilParameters,
+  context: CommandContext
+): UntilCommand => {
+  if (params.definition === undefined) {
+    throw new Error("definition is required for action=machine");
+  }
+  const stray = MACHINE_ONLY.filter((key) => params[key] !== undefined);
+  if (stray.length > 0) {
+    throw new Error(
+      `action=machine takes sensors and entry actions from definition; remove ${stray.join(", ")}`
+    );
+  }
+  // Detach from the caller's object so the stored definition stays immutable.
+  const machine = parseMachineWatchDef(structuredClone(params.definition));
+  const cwd = resolve(context.cwd, expandPath(params.cwd ?? "."));
+  if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
+    throw new Error(`cwd is not a directory: ${cwd}`);
+  }
+  const definition: MachineDefinition = {
+    checkTimeoutMs:
+      (params.checkTimeoutSeconds ?? DEFAULT_CHECK_TIMEOUT_SECONDS) * 1_000,
+    cwd,
+    ...(params.timeoutSeconds === undefined
+      ? {}
+      : { expiresAt: context.startedAt + params.timeoutSeconds * 1_000 }),
+    intervalMs: shortestIntervalMs(machine),
+    kind: "machine",
+    label: params.label?.trim() || machine.id,
+    machine,
+  };
+  return { action: "machine", definition, startedAt: context.startedAt };
+};
+
 export const parseUntilCommand = (
   params: UntilParameters,
   context: CommandContext
@@ -318,6 +393,9 @@ export const parseUntilCommand = (
     }
     case "repeat": {
       return recurringCommandFrom(params, context);
+    }
+    case "machine": {
+      return machineCommandFrom(params, context);
     }
     case "list": {
       return { action: "list" };

@@ -19,6 +19,25 @@ import type {
 } from "./domain.ts";
 import { systemJitter } from "./jitter.ts";
 import type { UntilJitter } from "./jitter.ts";
+import { advanceMachine, dueSensors, needsAdvance } from "./machine-sensing.ts";
+import type {
+  MachineAction,
+  MachineSensorCheck,
+  MachineTick,
+} from "./machine-sensing.ts";
+
+/** Emitted for each entry action of a state a machine watch enters. */
+export interface MachineActionEmitted {
+  readonly action: MachineAction;
+  readonly type: "machine.action";
+  readonly watchId: string;
+}
+
+export interface SensorResults {
+  readonly checked: readonly string[];
+  readonly fired: readonly string[];
+  readonly last?: CheckResult;
+}
 
 export interface UntilCheckInput {
   readonly command: string;
@@ -110,6 +129,17 @@ const REFUSE = undefined;
 const failureMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+interface EmitActions {
+  readonly emit: (event: MachineActionEmitted) => void;
+}
+
+/** Emit a tick's entry actions; the host routes wake and notify. */
+const emitTick = (enq: EmitActions, id: string, tick: MachineTick): void => {
+  for (const action of tick.actions) {
+    enq.emit({ action, type: "machine.action", watchId: id });
+  }
+};
+
 /**
  * XState 6: transitions are functions that return a target and a shallow
  * context patch, or undefined to refuse. Guards are plain conditions inside
@@ -140,6 +170,27 @@ export function createWatchMachine(
       checkCondition: createAsyncLogic<UntilCheckResult, ShellGate>({
         run: async ({ input, signal }) => runCheck(input, signal),
       }),
+      // Each due sensor runs once per tick, so one sensor never overlaps itself.
+      checkSensors: createAsyncLogic<
+        SensorResults,
+        { readonly sensors: readonly MachineSensorCheck[] }
+      >({
+        run: async ({ input, signal }) => {
+          const results = await Promise.all(
+            input.sensors.map(async (sensor) => ({
+              name: sensor.name,
+              result: await runCheck(sensor.gate, signal),
+            }))
+          );
+          return {
+            checked: results.map((item) => item.name),
+            fired: results
+              .filter((item) => passed(item.result))
+              .map((item) => item.name),
+            last: results.at(-1)?.result,
+          };
+        },
+      }),
       expiryTimer: createCallbackLogic<
         WatchEvent,
         { readonly expiresAt?: number }
@@ -163,6 +214,9 @@ export function createWatchMachine(
     },
     schemas: {
       context: types<WatchContext>(),
+      emitted: {
+        "machine.action": types<MachineActionEmitted>(),
+      },
       events: {
         CANCEL: types<object>(),
         COMPLETE: types<object>(),
@@ -281,6 +335,79 @@ export function createWatchMachine(
               src: "checkCondition",
             },
           },
+          sensing: {
+            entry: ({ context }) => ({
+              context: {
+                facts: {
+                  ...context.facts,
+                  attempts: context.facts.attempts + 1,
+                },
+              },
+            }),
+            invoke: {
+              id: "checkSensors",
+              input: ({ context }) => {
+                if (context.definition.kind !== "machine") {
+                  throw new Error("sensing requires a machine watch");
+                }
+                return {
+                  sensors: dueSensors(context.definition, context.facts, now()),
+                };
+              },
+              onDone: ({ context, event }, enq) => {
+                const { definition } = context;
+                if (definition.kind !== "machine") return REFUSE;
+                const checkedAt = now();
+                const { checked, fired, last } = event.output;
+                const facts = {
+                  ...context.facts,
+                  lastCheckedAt: checkedAt,
+                  ...(last === undefined ? {} : { lastResult: last }),
+                };
+                let tick: MachineTick;
+                try {
+                  tick = advanceMachine(
+                    definition,
+                    facts,
+                    checkedAt,
+                    fired,
+                    checked
+                  );
+                } catch (error) {
+                  return {
+                    context: {
+                      facts: {
+                        ...facts,
+                        failure: {
+                          kind: "machine" as const,
+                          message: failureMessage(error),
+                        },
+                      },
+                    },
+                    target: "#watch.failed",
+                  };
+                }
+                emitTick(enq, facts.id, tick);
+                return {
+                  context: { facts: tick.facts },
+                  target: tick.done ? "#watch.completed" : "routing",
+                };
+              },
+              onError: ({ context, event }) => ({
+                context: {
+                  facts: {
+                    ...context.facts,
+                    failure: {
+                      kind: "gate" as const,
+                      message: failureMessage(event.error),
+                    },
+                  },
+                },
+                target: "#watch.failed",
+              }),
+              src: "checkSensors",
+            },
+          },
           duePending: {
             on: {
               DELIVERY_STARTED: ({ context, event }) => ({
@@ -308,11 +435,47 @@ export function createWatchMachine(
             },
           },
           routing: {
-            always: ({ context }) => {
+            always: ({ context }, enq) => {
               if (expired(context)) {
                 return {
                   context: { facts: coalesceAtExpiry(context, now()) },
                   target: "#watch.expired",
+                };
+              }
+              const { definition } = context;
+              if (definition.kind === "machine") {
+                const at = now();
+                let { facts } = context;
+                if (needsAdvance(definition, facts, at)) {
+                  let tick: MachineTick;
+                  try {
+                    tick = advanceMachine(definition, facts, at);
+                  } catch (error) {
+                    return {
+                      context: {
+                        facts: {
+                          ...facts,
+                          failure: {
+                            kind: "machine" as const,
+                            message: failureMessage(error),
+                          },
+                        },
+                      },
+                      target: "#watch.failed",
+                    };
+                  }
+                  emitTick(enq, facts.id, tick);
+                  ({ facts } = tick);
+                  if (tick.done) {
+                    return { context: { facts }, target: "#watch.completed" };
+                  }
+                }
+                return {
+                  context: { facts },
+                  target:
+                    dueSensors(definition, facts, at).length > 0
+                      ? "sensing"
+                      : "waiting",
                 };
               }
               if (context.facts.deliveryPending) {

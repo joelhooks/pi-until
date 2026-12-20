@@ -3,8 +3,8 @@ title: pi-until session lifecycle and delivery arbitration
 type: project
 status: active
 created: 2026-08-27
-updated: 2026-11-11
-tags: [pi-until, pi-extension, xstate, reload, recurrence, telemetry, compaction]
+updated: 2026-12-19
+tags: [pi-until, pi-extension, xstate, reload, recurrence, telemetry, compaction, machine-watch]
 ---
 
 ## Purpose
@@ -56,6 +56,16 @@ On 2026-09-25 Joel reported that short-interval watches disturbed compaction in 
 Compaction inside an agent run needs no hold: threshold, overflow, and between-tool-step compaction happen while the arbiter is already busy. Checks keep running during a hold; only dispatch waits. `ctx.isIdle()` is false while Pi compacts, so starting a watch then must not mark the session busy, or the queue would wait for a turn that never comes. Pre-prompt compaction after an aborted run has the same shape as manual compaction and gets the same hold.
 
 An acknowledgement timeout is uncertainty, not proof that Pi rejected the message. Sending another follow-up at that point could stack agent turns.
+
+## Machine watches (2026-12-19)
+
+`action: "machine"` adds a third watch kind to the same watch actor, not a separate registry. Its facts carry the step snapshot and per-sensor due times, so it rides the existing version 3 suspension, quit handoff, dedupe by watch id, and `/until-resume` unchanged.
+
+- Resume re-enters nothing: the restored snapshot keeps its state and `enteredAt`, entry actions do not repeat, and an `after` deadline that passed while Pi was closed fires on resume with the transition stamped at the deadline.
+- `wake` entry actions are terminal-kind arbiter requests with a `terminal:<id>:machine:` dedupe prefix. They inherit the compaction hold, settlement, and quit carry-over. Cancel drops queued ones. Like other terminal wakes, a wake queued but not yet dispatched at `/reload` is lost.
+- A restored snapshot whose state is missing from the definition fails the watch with the parser's message.
+- Downgrade only: an older pi-until reading an entry that holds a machine watch treats it as malformed.
+- A crash or reboot still ends it. Trips that must outlive Pi use the peons `host_watch` runner on the same `src/machine-watch.ts` definitions.
 
 ## Agent contract
 
