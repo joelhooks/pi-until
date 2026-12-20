@@ -19,6 +19,7 @@ export const MACHINE_WATCH_LIMITS = {
   maxStates: 32,
   /** Timer transitions one step may take; a timer cycle catches up over later steps. */
   maxTimerTransitionsPerStep: 1024,
+  maxSeconds: 366 * 24 * 60 * 60,
   minAfterSeconds: 1,
   minSensorIntervalSeconds: 1,
 } as const;
@@ -175,11 +176,12 @@ const checkSensors = (def: MachineWatchDef): void => {
     checkName(`sensors.${name}`, name);
     if (
       !Number.isFinite(sensor.intervalSeconds) ||
-      sensor.intervalSeconds < MACHINE_WATCH_LIMITS.minSensorIntervalSeconds
+      sensor.intervalSeconds < MACHINE_WATCH_LIMITS.minSensorIntervalSeconds ||
+      sensor.intervalSeconds > MACHINE_WATCH_LIMITS.maxSeconds
     ) {
       refuse(
         `sensors.${name}.intervalSeconds`,
-        `must be at least ${MACHINE_WATCH_LIMITS.minSensorIntervalSeconds}`
+        `must be between ${MACHINE_WATCH_LIMITS.minSensorIntervalSeconds} and ${MACHINE_WATCH_LIMITS.maxSeconds}`
       );
     }
   }
@@ -192,14 +194,15 @@ const checkAfter = (
 ): void => {
   if (
     !Number.isFinite(after.seconds) ||
-    after.seconds < MACHINE_WATCH_LIMITS.minAfterSeconds
+    after.seconds < MACHINE_WATCH_LIMITS.minAfterSeconds ||
+    after.seconds > MACHINE_WATCH_LIMITS.maxSeconds
   ) {
     refuse(
       `${field}.after.seconds`,
-      `must be at least ${MACHINE_WATCH_LIMITS.minAfterSeconds}`
+      `must be between ${MACHINE_WATCH_LIMITS.minAfterSeconds} and ${MACHINE_WATCH_LIMITS.maxSeconds}`
     );
   }
-  if (def.states[after.target] === undefined) {
+  if (!Object.hasOwn(def.states, after.target)) {
     refuse(`${field}.after.target`, `unknown target state "${after.target}"`);
   }
 };
@@ -218,10 +221,10 @@ const checkState = (
     refuse(field, "a final state takes no transitions (on, after)");
   }
   for (const [sensor, target] of Object.entries(state.on ?? {})) {
-    if (def.sensors[sensor] === undefined) {
+    if (!Object.hasOwn(def.sensors, sensor)) {
       refuse(`${field}.on.${sensor}`, `unknown sensor "${sensor}"`);
     }
-    if (def.states[target] === undefined) {
+    if (!Object.hasOwn(def.states, target)) {
       refuse(`${field}.on.${sensor}`, `unknown target state "${target}"`);
     }
   }
@@ -238,7 +241,7 @@ const checkState = (
 const checkGraph = (def: MachineWatchDef): void => {
   checkCounts(def);
   checkSensors(def);
-  if (def.states[def.initial] === undefined) {
+  if (!Object.hasOwn(def.states, def.initial)) {
     refuse("initial", `unknown state "${def.initial}"`);
   }
   for (const [name, state] of Object.entries(def.states)) {
@@ -247,6 +250,23 @@ const checkGraph = (def: MachineWatchDef): void => {
   if (!Object.values(def.states).some((state) => state.final === true)) {
     refuse("states", "needs at least one final state");
   }
+  const seen = new Set<string>([def.initial]);
+  const queue = [def.initial];
+  for (let name = queue.shift(); name !== undefined; name = queue.shift()) {
+    const state = def.states[name];
+    if (state?.final === true) return;
+    const targets = [
+      ...Object.values(state?.on ?? {}),
+      ...(state?.after ? [state.after.target] : []),
+    ];
+    for (const target of targets) {
+      if (!seen.has(target)) {
+        seen.add(target);
+        queue.push(target);
+      }
+    }
+  }
+  refuse("states", `no final state is reachable from "${def.initial}"`);
 };
 
 /**
@@ -254,11 +274,19 @@ const checkGraph = (def: MachineWatchDef): void => {
  * field: shape errors, unknown targets, sensors or initial state, no final
  * state, an `after` under 1 s, or more than 32 states or 16 sensors.
  */
+const deepFreeze = <T>(value: T): T => {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) deepFreeze(child);
+  }
+  return value;
+};
+
 export const parseMachineWatchDef = (value: unknown): MachineWatchDef => {
   const problem = shapeError(value);
   if (problem !== undefined) throw new MachineWatchDefError(problem);
   // SAFETY: Value.Errors found no mismatch against machineWatchDefSchema.
-  const def = value as MachineWatchDef;
+  const def = deepFreeze(structuredClone(value) as MachineWatchDef);
   checkGraph(def);
   return def;
 };
@@ -286,7 +314,7 @@ export const parseMachineWatchSnapshot = (
   if (record.version !== 1) return bad("version must be 1");
   if (
     typeof record.state !== "string" ||
-    def.states[record.state] === undefined
+    !Object.hasOwn(def.states, record.state)
   ) {
     return bad(`unknown state "${String(record.state)}"`);
   }
@@ -511,7 +539,7 @@ export const step = (
   input: MachineWatchStepInput
 ): MachineWatchStep => {
   for (const name of input.fired) {
-    if (def.sensors[name] === undefined) {
+    if (!Object.hasOwn(def.sensors, name)) {
       throw new MachineWatchDefError(
         `machine watch fired: unknown sensor "${name}"`
       );
@@ -525,7 +553,7 @@ export const step = (
     current = initial;
     actions.push(...actionsFrom(effects));
   } else {
-    if (def.states[snapshot.state] === undefined) {
+    if (!Object.hasOwn(def.states, snapshot.state)) {
       throw new MachineWatchDefError(
         `machine watch snapshot: unknown state "${snapshot.state}"`
       );
@@ -540,16 +568,20 @@ export const step = (
     current = next;
     actions.push(...actionsFrom(effects));
   };
+  let timersCaughtUp = false;
   for (
     let fired = 0;
     fired < MACHINE_WATCH_LIMITS.maxTimerTransitionsPerStep;
     fired += 1
   ) {
     const dueAt = timerDueAtOf(def, toSnapshot(current));
-    if (dueAt === undefined || dueAt > input.now) break;
+    if (dueAt === undefined || dueAt > input.now) {
+      timersCaughtUp = true;
+      break;
+    }
     send({ at: dueAt, type: AFTER_EVENT });
   }
-  for (const name of input.fired) {
+  for (const name of timersCaughtUp ? input.fired : []) {
     if (def.states[toSnapshot(current).state]?.final === true) break;
     send({ at: input.now, type: name });
   }

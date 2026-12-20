@@ -369,11 +369,56 @@ describe("machine watch definition parsing", () => {
     );
   });
 
+  it("refuses inherited names as states, targets or sensors (review)", () => {
+    const initial = clone() as { initial: string };
+    initial.initial = "toString";
+    expect(refusal(initial)).toBe(
+      'machine watch initial: unknown state "toString"'
+    );
+    const target = clone();
+    (target.states.landed.after as { target: string }).target = "constructor";
+    expect(refusal(target)).toMatch(/unknown target state "constructor"/u);
+    expect(() =>
+      parseMachineWatchSnapshot(trip(), {
+        version: 1,
+        state: "toString",
+        enteredAt: 0,
+        history: [],
+      })
+    ).toThrow(/unknown state|toString/u);
+  });
+
+  it("refuses a definition whose final state can't be reached (review)", () => {
+    const def = {
+      id: "stuck",
+      initial: "a",
+      sensors: {},
+      states: { a: {}, done: { final: true } },
+    };
+    expect(refusal(def)).toBe(
+      'machine watch states: no final state is reachable from "a"'
+    );
+  });
+
+  it("refuses timers too long to count in milliseconds (review)", () => {
+    const def = clone();
+    def.states.landed.after.seconds = 1e308;
+    expect(refusal(def)).toMatch(/must be between 1 and 31622400/u);
+  });
+
+  it("owns a frozen copy, so later edits to the input change nothing (review)", () => {
+    const input = clone();
+    const def = parseMachineWatchDef(input);
+    expect(Object.isFrozen(def.states)).toBe(true);
+    input.initial = "arrived";
+    expect(def.initial).toBe(tripFixture.initial);
+  });
+
   it("refuses an after under one second", () => {
     const def = clone();
     def.states.landed.after.seconds = 0.5;
     expect(refusal(def)).toBe(
-      "machine watch states.landed.after.seconds: must be at least 1"
+      "machine watch states.landed.after.seconds: must be between 1 and 31622400"
     );
   });
 
@@ -435,7 +480,7 @@ describe("machine watch definition parsing", () => {
     const def = clone();
     def.sensors.landed.intervalSeconds = 0;
     expect(refusal(def)).toBe(
-      "machine watch sensors.landed.intervalSeconds: must be at least 1"
+      "machine watch sensors.landed.intervalSeconds: must be between 1 and 31622400"
     );
   });
 });
