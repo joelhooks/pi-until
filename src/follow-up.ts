@@ -1,4 +1,4 @@
-import { assign, setup } from "xstate";
+import { setup, types } from "xstate";
 
 interface FollowUpRequestBase {
   readonly dedupeKey: string;
@@ -83,112 +83,136 @@ const contains = (
   context.active?.dedupeKey === request.dedupeKey ||
   context.queue.some((item) => item.dedupeKey === request.dedupeKey);
 
-export const createFollowUpMachine = (ports: FollowUpPorts) =>
-  setup({
-    actions: {
-      activateNext: assign(({ context }) => {
-        const [active, ...queue] = context.queue;
-        return { active, queue };
-      }),
-      clearActive: assign({ active: undefined }),
-      dispatchActive: ({ context }) => {
-        if (context.active !== undefined) ports.dispatch(context.active);
+interface FollowUpArgs {
+  readonly context: FollowUpContext;
+}
+
+type FollowUpEnqueue = (effect: () => void) => void;
+
+const withQueued = (
+  context: FollowUpContext,
+  request: FollowUpRequest
+): readonly FollowUpRequest[] =>
+  contains(context, request) ? context.queue : [...context.queue, request];
+
+/** XState 6 reads an undefined result as no change; on a transition it also means not handled. */
+const REFUSE = undefined;
+
+const matchesActive = (context: FollowUpContext, id: string): boolean =>
+  context.active?.id === id;
+
+// One retry at the head of the queue, then give up loudly. The retry
+// keeps its request id. A late MESSAGE_STARTED for the lost copy can't
+// match it, because Pi starts a queued follow-up before the run holding
+// it settles, and only a settle (or the idle cap) declares it lost.
+const requeueLost = (
+  context: FollowUpContext
+): Pick<FollowUpContext, "active" | "queue"> => {
+  const { active } = context;
+  if (active === undefined || active.retried === true) {
+    return { active: undefined, queue: context.queue };
+  }
+  return {
+    active: undefined,
+    queue: [{ ...active, retried: true }, ...context.queue],
+  };
+};
+
+const markSessionBusy = () => ({ context: { sessionBusy: true } });
+
+const settleIdle = () => ({
+  context: { compacting: false, sessionBusy: false },
+  target: "routing" as const,
+});
+
+/**
+ * XState 6: every transition is a function that returns a target and a
+ * shallow context patch, or undefined to refuse. Port calls are queued with
+ * `enq` against the values this transition read, so a later patch never
+ * changes what a port receives.
+ */
+export const createFollowUpMachine = (ports: FollowUpPorts) => {
+  const reportLost = (active: FollowUpRequest | undefined) => {
+    if (active === undefined) return;
+    const retrying = active.retried !== true;
+    ports.lost?.(active, retrying);
+    if (retrying) return;
+    // A one-shot result has nowhere else to go, so its loss is a failure.
+    // A recurring tick is skipped: failing it would end the whole watch.
+    if (active.kind === "recurring") ports.skipped?.(active);
+    else ports.failed?.(active);
+  };
+  const lostToRouting = (
+    { context }: FollowUpArgs,
+    enq: FollowUpEnqueue,
+    idle: boolean
+  ) => {
+    const { active } = context;
+    enq(() => reportLost(active));
+    return {
+      context: {
+        ...requeueLost(context),
+        ...(idle ? { compacting: false, sessionBusy: false } : {}),
       },
-      dropQueueHead: assign({
-        queue: ({ context }) => context.queue.slice(1),
-      }),
-      dropQueued: assign({
-        queue: ({ context, event }) =>
-          event.type === "DROP"
-            ? context.queue.filter(
-                (request) => request.dedupeKey !== event.dedupeKey
-              )
-            : context.queue,
-      }),
-      enqueue: assign({
-        queue: ({ context, event }) =>
-          event.type !== "ENQUEUE" || contains(context, event.request)
-            ? context.queue
-            : [...context.queue, event.request],
-      }),
-      markCompacting: assign({ compacting: true }),
-      markCompactionEnded: assign({ compacting: false }),
-      markSessionBusy: assign({ sessionBusy: true }),
-      markSessionIdle: assign({ compacting: false, sessionBusy: false }),
-      recordDispatchTime: assign({
-        active: ({ context }) => {
-          if (context.active?.kind !== "recurring" || ports.now === undefined) {
-            return context.active;
-          }
-          return { ...context.active, dispatchedAt: ports.now() };
-        },
-      }),
-      reportFailure: ({ context }) => {
-        if (context.active !== undefined) ports.failed?.(context.active);
-      },
-      reportSettled: ({ context }) => {
-        if (context.active !== undefined) ports.settled(context.active);
-      },
-      reportStarted: ({ context }) => {
-        if (context.active !== undefined) ports.started(context.active);
-      },
-      reportLost: ({ context }) => {
-        const { active } = context;
-        if (active === undefined) return;
-        const retrying = active.retried !== true;
-        ports.lost?.(active, retrying);
-        if (retrying) return;
-        // A one-shot result has nowhere else to go, so its loss is a failure.
-        // A recurring tick is skipped: failing it would end the whole watch.
-        if (active.kind === "recurring") ports.skipped?.(active);
-        else ports.failed?.(active);
-      },
-      // One retry at the head of the queue, then give up loudly. The retry
-      // keeps its request id. A late MESSAGE_STARTED for the lost copy can't
-      // match it, because Pi starts a queued follow-up before the run holding
-      // it settles, and only a settle (or the idle cap) declares it lost.
-      requeueLost: assign(({ context }) => {
-        const { active } = context;
-        if (active === undefined || active.retried === true) {
-          return { active: undefined };
-        }
-        return {
-          active: undefined,
-          queue: [{ ...active, retried: true }, ...context.queue],
-        };
-      }),
-      reportUnacknowledged: ({ context }) => {
-        if (context.active !== undefined) {
-          ports.unacknowledged?.(context.active);
-        }
-      },
-    },
+      target: "routing" as const,
+    };
+  };
+  const enqueue = ({
+    context,
+    event,
+  }: FollowUpArgs & {
+    readonly event: { readonly request: FollowUpRequest };
+  }) => ({
+    context: { queue: withQueued(context, event.request) },
+  });
+  const failActive = (
+    {
+      context,
+      event,
+    }: FollowUpArgs & { readonly event: { readonly id: string } },
+    enq: FollowUpEnqueue
+  ) => {
+    const { active } = context;
+    if (active === undefined || !matchesActive(context, event.id)) {
+      return REFUSE;
+    }
+    enq(() => ports.failed?.(active));
+    return { context: { active: undefined }, target: "routing" as const };
+  };
+  const startActive = (
+    {
+      context,
+      event,
+    }: FollowUpArgs & { readonly event: { readonly id: string } },
+    enq: FollowUpEnqueue
+  ) => {
+    const { active } = context;
+    if (active === undefined || !matchesActive(context, event.id)) {
+      return REFUSE;
+    }
+    enq(() => ports.started(active));
+    return { target: "awaitingSettlement" as const };
+  };
+
+  return setup({
     delays: {
       compactionGrace: ports.compactionGraceMs ?? DEFAULT_COMPACTION_GRACE_MS,
       dispatchAck: ports.dispatchAckMs ?? DEFAULT_DISPATCH_ACK_MS,
       uncertainMax: ports.uncertainMaxMs ?? DEFAULT_UNCERTAIN_MAX_MS,
     },
-    guards: {
-      hasQueued: ({ context }) => context.queue.length > 0,
-      isCompacting: ({ context }) => context.compacting,
-      isQueueHeadStale: ({ context }) => {
-        const [head] = context.queue;
-        return head !== undefined && !(ports.isLive?.(head) ?? true);
+    schemas: {
+      context: types<FollowUpContext>(),
+      events: {
+        COMPACTION_ENDED: types<object>(),
+        COMPACTION_STARTED: types<object>(),
+        DISPATCH_FAILED: types<{ readonly id: string }>(),
+        DROP: types<{ readonly dedupeKey: string }>(),
+        ENQUEUE: types<{ readonly request: FollowUpRequest }>(),
+        MESSAGE_STARTED: types<{ readonly id: string }>(),
+        SESSION_BUSY: types<object>(),
+        SESSION_SETTLED: types<object>(),
       },
-      isSessionBusy: ({ context }) => context.sessionBusy,
-      isSessionIdle: ({ context }) => !context.sessionBusy,
-      matchesActive: ({ context, event }) =>
-        (event.type === "DISPATCH_FAILED" ||
-          event.type === "MESSAGE_STARTED") &&
-        context.active?.id === event.id,
-    },
-    types: {
-      // SAFETY: XState reads these empty values only as compile-time type witnesses.
-      context: {} as FollowUpContext,
-      // SAFETY: XState reads these empty values only as compile-time type witnesses.
-      events: {} as FollowUpEvent,
-      // SAFETY: XState reads these empty values only as compile-time type witnesses.
-      input: {} as FollowUpMachineInput,
+      input: types<FollowUpMachineInput>(),
     },
   }).createMachine({
     context: ({ input }) => ({
@@ -201,42 +225,61 @@ export const createFollowUpMachine = (ports: FollowUpPorts) =>
     on: {
       // An agent run owns the session through its own compaction, so outside
       // the idle states compaction is only a fact for the next routing pass.
-      COMPACTION_ENDED: { actions: "markCompactionEnded" },
-      COMPACTION_STARTED: { actions: "markCompacting" },
-      DROP: { actions: "dropQueued" },
+      COMPACTION_ENDED: () => ({ context: { compacting: false } }),
+      COMPACTION_STARTED: () => ({ context: { compacting: true } }),
+      DROP: ({ context, event }) => ({
+        context: {
+          queue: context.queue.filter(
+            (request) => request.dedupeKey !== event.dedupeKey
+          ),
+        },
+      }),
     },
     states: {
       awaitingSettlement: {
         on: {
-          ENQUEUE: { actions: "enqueue" },
-          SESSION_BUSY: { actions: "markSessionBusy" },
-          SESSION_SETTLED: {
-            actions: ["markSessionIdle", "reportSettled", "clearActive"],
-            target: "routing",
+          ENQUEUE: enqueue,
+          SESSION_BUSY: markSessionBusy,
+          SESSION_SETTLED: ({ context }, enq) => {
+            const { active } = context;
+            if (active !== undefined) enq(() => ports.settled(active));
+            return {
+              context: {
+                active: undefined,
+                compacting: false,
+                sessionBusy: false,
+              },
+              target: "routing",
+            };
           },
         },
       },
       awaitingStart: {
         after: {
-          dispatchAck: {
-            actions: "reportUnacknowledged",
-            target: "startUncertain",
+          dispatchAck: ({ context }, enq) => {
+            const { active } = context;
+            if (active !== undefined) {
+              enq(() => ports.unacknowledged?.(active));
+            }
+            return { target: "startUncertain" };
           },
         },
-        entry: ["recordDispatchTime", "dispatchActive"],
+        entry: ({ context }, enq) => {
+          const { active } = context;
+          if (active === undefined) return REFUSE;
+          const dispatched =
+            active.kind === "recurring" && ports.now !== undefined
+              ? { ...active, dispatchedAt: ports.now() }
+              : active;
+          enq(() => ports.dispatch(dispatched));
+          if (dispatched === active) return REFUSE;
+          return { context: { active: dispatched } };
+        },
         on: {
-          DISPATCH_FAILED: {
-            actions: ["reportFailure", "clearActive"],
-            guard: "matchesActive",
-            target: "routing",
-          },
-          ENQUEUE: { actions: "enqueue" },
-          MESSAGE_STARTED: {
-            actions: "reportStarted",
-            guard: "matchesActive",
-            target: "awaitingSettlement",
-          },
-          SESSION_BUSY: { actions: "markSessionBusy" },
+          DISPATCH_FAILED: failActive,
+          ENQUEUE: enqueue,
+          MESSAGE_STARTED: startActive,
+          SESSION_BUSY: markSessionBusy,
         },
       },
       startUncertain: {
@@ -244,45 +287,33 @@ export const createFollowUpMachine = (ports: FollowUpPorts) =>
         // settle (every run emits agent_settled), and SESSION_SETTLED below
         // decides. Don't turn this into a polling loop.
         after: {
-          uncertainMax: {
-            actions: ["reportLost", "requeueLost"],
-            guard: "isSessionIdle",
-            target: "routing",
+          uncertainMax: (args, enq) => {
+            if (args.context.sessionBusy) return REFUSE;
+            return lostToRouting(args, enq, false);
           },
         },
         on: {
-          DISPATCH_FAILED: {
-            actions: ["reportFailure", "clearActive"],
-            guard: "matchesActive",
-            target: "routing",
-          },
-          ENQUEUE: { actions: "enqueue" },
-          MESSAGE_STARTED: {
-            actions: "reportStarted",
-            guard: "matchesActive",
-            target: "awaitingSettlement",
-          },
-          SESSION_BUSY: { actions: "markSessionBusy" },
-          SESSION_SETTLED: {
-            actions: ["markSessionIdle", "reportLost", "requeueLost"],
-            target: "routing",
-          },
+          DISPATCH_FAILED: failActive,
+          ENQUEUE: enqueue,
+          MESSAGE_STARTED: startActive,
+          SESSION_BUSY: markSessionBusy,
+          SESSION_SETTLED: (args, enq) => lostToRouting(args, enq, true),
         },
       },
       compacting: {
         on: {
-          COMPACTION_ENDED: {
-            actions: "markCompactionEnded",
+          COMPACTION_ENDED: () => ({
+            context: { compacting: false },
             target: "compactionGrace",
-          },
-          ENQUEUE: { actions: "enqueue" },
-          SESSION_BUSY: { actions: "markSessionBusy", target: "busy" },
+          }),
+          ENQUEUE: enqueue,
+          SESSION_BUSY: () => ({
+            context: { sessionBusy: true },
+            target: "busy",
+          }),
           // Pi settles only after compaction finishes; a missed end event
           // must not strand the queue.
-          SESSION_SETTLED: {
-            actions: "markSessionIdle",
-            target: "routing",
-          },
+          SESSION_SETTLED: settleIdle,
         },
       },
       compactionGrace: {
@@ -290,56 +321,57 @@ export const createFollowUpMachine = (ports: FollowUpPorts) =>
           compactionGrace: { target: "routing" },
         },
         on: {
-          COMPACTION_STARTED: {
-            actions: "markCompacting",
+          COMPACTION_STARTED: () => ({
+            context: { compacting: true },
             target: "compacting",
-          },
-          ENQUEUE: { actions: "enqueue" },
-          SESSION_BUSY: { actions: "markSessionBusy", target: "busy" },
-          SESSION_SETTLED: {
-            actions: "markSessionIdle",
-            target: "routing",
-          },
+          }),
+          ENQUEUE: enqueue,
+          SESSION_BUSY: () => ({
+            context: { sessionBusy: true },
+            target: "busy",
+          }),
+          SESSION_SETTLED: settleIdle,
         },
       },
       busy: {
         on: {
-          ENQUEUE: { actions: "enqueue" },
-          SESSION_SETTLED: {
-            actions: "markSessionIdle",
-            target: "routing",
-          },
+          ENQUEUE: enqueue,
+          SESSION_SETTLED: settleIdle,
         },
       },
       routing: {
-        always: [
-          {
-            actions: "dropQueueHead",
-            guard: "isQueueHeadStale",
-            target: "routing",
-          },
-          { guard: "isSessionBusy", target: "busy" },
-          { guard: "isCompacting", target: "compacting" },
-          {
-            actions: "activateNext",
-            guard: "hasQueued",
-            target: "awaitingStart",
-          },
-          { target: "ready" },
-        ],
+        always: ({ context }) => {
+          const [head, ...rest] = context.queue;
+          if (head !== undefined && !(ports.isLive?.(head) ?? true)) {
+            return { context: { queue: rest }, target: "routing" };
+          }
+          if (context.sessionBusy) return { target: "busy" };
+          if (context.compacting) return { target: "compacting" };
+          if (head !== undefined) {
+            return {
+              context: { active: head, queue: rest },
+              target: "awaitingStart",
+            };
+          }
+          return { target: "ready" };
+        },
       },
       ready: {
         on: {
-          COMPACTION_STARTED: {
-            actions: "markCompacting",
+          COMPACTION_STARTED: () => ({
+            context: { compacting: true },
             target: "compacting",
-          },
-          ENQUEUE: { actions: "enqueue", target: "routing" },
-          SESSION_BUSY: { actions: "markSessionBusy", target: "busy" },
+          }),
+          ENQUEUE: (args) => ({ ...enqueue(args), target: "routing" }),
+          SESSION_BUSY: () => ({
+            context: { sessionBusy: true },
+            target: "busy",
+          }),
         },
       },
     },
   });
+};
 
 /**
  * Version 1 request from another extension to share this session's arbiter.
