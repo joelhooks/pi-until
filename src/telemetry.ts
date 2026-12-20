@@ -25,6 +25,7 @@ const wakeSchema = Type.Union([Type.Literal("agent"), Type.Literal("notify")]);
 const watchKindSchema = Type.Union([
   Type.Literal("until"),
   Type.Literal("recurring"),
+  Type.Literal("machine"),
 ]);
 const finalStatusSchema = Type.Union([
   Type.Literal("succeeded"),
@@ -89,6 +90,7 @@ const actionSchema = Type.Object({
   action: Type.Union([
     Type.Literal("start"),
     Type.Literal("repeat"),
+    Type.Literal("machine"),
     Type.Literal("list"),
     Type.Literal("status"),
     Type.Literal("complete"),

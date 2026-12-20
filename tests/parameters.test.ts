@@ -45,6 +45,29 @@ describe("until tool parameters", () => {
     expect(Value.Check(untilParameters, prepared)).toBe(true);
   });
 
+  it("repairs a machine definition the bridge sent as a JSON string", () => {
+    const definition = {
+      id: "trip",
+      initial: "home",
+      sensors: { left: { condition: "test -f left", intervalSeconds: 30 } },
+      states: {
+        away: { entry: [{ wake: "Left home." }], final: true },
+        home: { on: { left: "away" } },
+      },
+    };
+    const prepared = prepareUntilArguments({
+      action: "machine",
+      definition: JSON.stringify(definition),
+      timeoutSeconds: "86400",
+    });
+    expect(prepared).toMatchObject({ definition, timeoutSeconds: 86_400 });
+    expect(Value.Check(untilParameters, prepared)).toBe(true);
+    expect(parseUntilCommand(prepared, context)).toMatchObject({
+      action: "machine",
+      definition: { kind: "machine", label: "trip", intervalMs: 30_000 },
+    });
+  });
+
   it("parses a normalized transport value into one immutable command", () => {
     const prepared = prepareUntilArguments({
       action: "repeat",

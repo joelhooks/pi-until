@@ -24,6 +24,7 @@ into a session-owned watch that leaves Pi free for other work.
 | --- | --- |
 | Resume when a cheap fact becomes true | `action: "start"` |
 | Ask the same agent to do work on a fixed cadence with ±10% jitter and a stable per-watch phase | `action: "repeat"` |
+| Follow a sequence of facts (left home, at the airport, landed) with timeouts between them | `action: "machine"` |
 | Survive Pi exit, session replacement, or reboot | Use a durable scheduler instead, such as `host_watch` or `watch_arm` from [peons](https://github.com/joelhooks/peons) when installed; both take `fromUntil` to move a live watch |
 
 A shell condition is a predicate, not a job. If the command changes the system, it does not belong in `pi-until`.
@@ -44,10 +45,11 @@ pi install /Users/joel/Code/joelhooks/pi-until
 
 ## Agent tool
 
-The extension registers `until` with six actions:
+The extension registers `until` with seven actions:
 
 - `start` — begin a background shell-condition watch.
 - `repeat` — begin a recurring agent follow-up.
+- `machine` — begin a state-machine watch: named states, shell sensors, and per-state timeouts.
 - `list` — list watches in this Pi session. While a successor waits for handoff, it also shows pending ids, labels, watch deadlines, and the handoff deadline from its fork snapshot. These are not active watches yet; do not re-arm them. If the snapshot has no inventory, the pending predecessor remains visible.
 - `status` — inspect one watch by ID.
 - `complete` — mark a recurring watch complete.
@@ -118,6 +120,80 @@ Cadence stays anchored to the original schedule. Watches started together would 
 One session-wide arbiter sends only one `pi-until` follow-up into Pi at a time. It waits for Pi to start that exact message and for the resulting agent turn to settle before it sends another. Missed ticks increase `missedTicks` instead of stacking agent turns. If acknowledgement takes more than five seconds, the arbiter pauses and warns instead of guessing that Pi discarded an accepted message. A late `message_start` resumes the lifecycle safely. A synchronous dispatch rejection fails the recurring watch.
 
 The arbiter never sends a follow-up while Pi compacts the session outside an agent run, such as a manual `/compact`. Pi starts an extension-triggered turn even while it compacts, and that turn races the summarizer on the uncompacted context. Checks keep running during compaction; a wake that comes due waits. When compaction ends or fails, the arbiter waits five more seconds so a prompt queued behind compaction starts first, then delivers. Compaction inside an agent run needs no hold because the run already owns the session.
+
+## Machine watches
+
+A `machine` call takes a `definition`, an optional `timeoutSeconds`, and an optional `label` (defaults to the definition's `id`). The definition names shell sensors and states. Each state lists the sensors that move it on, at most one `after` timeout, entry actions, and an optional `progress` label. A state with `final: true` ends the watch. The definition is parsed once at the boundary; an unknown target, sensor, or field is refused with its path.
+
+```ts
+until({
+  action: "machine",
+  label: "Airport trip",
+  timeoutSeconds: 172_800,
+  definition: {
+    id: "trip",
+    initial: "home",
+    sensors: {
+      "left-home": { condition: "test -f ~/trip/left", intervalSeconds: 30 },
+      "at-airport": {
+        condition: "test -f ~/trip/airport",
+        intervalSeconds: 60,
+      },
+      landed: { condition: "test -f ~/trip/landed", intervalSeconds: 120 },
+      arrived: { condition: "test -f ~/trip/arrived", intervalSeconds: 60 },
+    },
+    states: {
+      home: {
+        progress: "Home",
+        entry: [{ notify: "Trip watch armed" }],
+        on: { "left-home": "left-home" },
+      },
+      "left-home": {
+        progress: "On the way to the airport",
+        on: { "at-airport": "at-airport" },
+        after: { seconds: 10_800, target: "running-late" },
+      },
+      "running-late": {
+        progress: "Running late",
+        entry: [{ wake: "Left home three hours ago, not at the airport yet." }],
+        on: { "at-airport": "at-airport" },
+      },
+      "at-airport": {
+        progress: "At the airport",
+        entry: [{ notify: "At the airport" }],
+        on: { landed: "landed" },
+      },
+      landed: {
+        progress: "Landed",
+        entry: [{ wake: "Joel landed." }, { notify: "Landed" }],
+        on: { arrived: "arrived" },
+        after: { seconds: 7_200, target: "overdue" },
+      },
+      overdue: {
+        progress: "Overdue",
+        entry: [{ wake: "Landed two hours ago and not arrived. Check in." }],
+        on: { arrived: "arrived" },
+      },
+      arrived: {
+        progress: "Arrived",
+        final: true,
+        entry: [{ wake: "Joel arrived. Close out the trip." }],
+      },
+    },
+  },
+});
+```
+
+How it runs:
+
+- Only the current state's sensors run, each on its own interval, through the same bounded runner as `start`. Sensors never overlap themselves. Entering a state checks its sensors at once. Machine watches never jitter.
+- An `after` timeout counts from state entry, and its transition is stamped at the deadline even when the check that notices it runs later. A state with a timeout and no sensors still gets a tick at the deadline.
+- A `wake` entry action goes through the session arbiter like any other wake: compaction hold, dedupe, and settlement. A `notify` action only shows a UI notification and never starts a turn.
+- A final state completes the watch; its own entry actions are the closing wake. `timeoutSeconds` expiry wakes the agent once with the receipt. `cancel` stops sensors and drops the watch's queued wakes. `complete` is refused; only a final state completes a machine.
+- `list` shows `state=<state> (<progress>)`. `status` adds the next check, the deadline, and the last five state entries with what caused each.
+- Telemetry records a hash of the sensor names and conditions, never the conditions themselves.
+
+A machine watch survives `/reload` and a graceful quit followed by reopening the same session, or a declared successor. It resumes in the same state with its timer anchored to the original entry, so a deadline that passed while Pi was closed fires on resume. Entry actions of the current state do not repeat. A crash, SIGKILL, or reboot ends the watch. For a trip or anything else that must outlive Pi, use the `host_watch` runner from [peons](https://github.com/joelhooks/peons), which runs the same machine definitions on systemd timers.
 
 ## Agent contract
 

@@ -54,6 +54,39 @@ export const renderRecurringWakePacket = (
     `Call \`until\` with \`action=cancel\` and \`id=${receipt.id}\` to abort it.`,
   ].join("\n");
 
+export interface MachinePacketReceipt {
+  readonly enteredAt: number;
+  readonly final: boolean;
+  readonly id: string;
+  readonly label: string;
+  readonly progress: string;
+  readonly state: string;
+}
+
+/**
+ * A machine watch entered a state whose entry says wake. The state change is
+ * a fact; the text is the definition's own instruction for it.
+ */
+export const renderMachineWakePacket = (
+  text: string,
+  receipt: MachinePacketReceipt
+): string =>
+  [
+    "# Machine watch",
+    "",
+    text,
+    "",
+    "## Receipt",
+    `- Watch: \`${receipt.id}\` (${receipt.label})`,
+    `- State: ${receipt.state} (${receipt.progress})`,
+    `- Entered: ${iso(receipt.enteredAt)}`,
+    "",
+    "## Control",
+    receipt.final
+      ? "This is a final state; the watch is complete."
+      : `The watch keeps running. Call \`until\` with \`action=status\` and \`id=${receipt.id}\` for its state and history, or \`action=cancel\` to stop it.`,
+  ].join("\n");
+
 export const renderRecurringExpiredPacket = (
   snapshot: FollowUpSnapshot,
   receipt: Omit<RecurringPacketReceipt, "deliveredAt" | "nextDueAt">

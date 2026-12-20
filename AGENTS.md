@@ -21,7 +21,8 @@ Node is `24.18.0` or newer. Maintainers and CI use npm `11.16.0` (the `packageMa
 - `src/clock.ts` owns the injectable clock port used by machines and tests.
 - `src/jitter.ts` owns the injectable jitter source. It maps a key to a stable value, so a resumed watch recomputes its due time without persisting it.
 - `src/machine.ts` owns the XState 6 shell and recurring watch lifecycle.
-- `src/machine-watch.ts` owns machine-watch definitions (data only: states, sensors, one timer per state, `wake`/`notify` entry actions), their boundary parsing, and the pure `step()` built on XState 6 `transition()`. It never starts an actor, runs a sensor, or schedules a timer. Not wired into the tool yet.
+- `src/machine-watch.ts` owns machine-watch definitions (data only: states, sensors, one timer per state, `wake`/`notify` entry actions), their boundary parsing, and the pure `step()` built on XState 6 `transition()`. It never starts an actor, runs a sensor, or schedules a timer. Its exported API is shared with the peons `host_watch` runner; do not change it from here.
+- `src/machine-sensing.ts` owns the glue between a `machine` watch and `step()`: which sensors are due, per-sensor due times, the next tick (sensor or `after` timer), and the progress view. `src/machine.ts` runs due sensors in its `sensing` state and emits entry actions as `machine.action`; the extension routes `wake` through the arbiter and `notify` to the UI.
 - `src/follow-up.ts` owns the XState 6 session delivery queue, message acknowledgement, settlement, deduplication, and stale-work rejection.
 - `src/packet.ts` owns recurring Markdown wake and expiry packets.
 - `src/check.ts` owns bounded shell execution and process-group termination.

@@ -3,6 +3,7 @@ import type { Static } from "typebox";
 
 import { systemJitter } from "./jitter.ts";
 import type { UntilJitter } from "./jitter.ts";
+import { machineWatchDefSchema } from "./machine-watch.ts";
 
 type DeepReadonly<Value> = Value extends readonly unknown[]
   ? readonly DeepReadonly<Value[number]>[]
@@ -81,9 +82,28 @@ const recurringDefinitionSchema = Type.Object(
   { additionalProperties: false }
 );
 
+/**
+ * A state machine over shell sensors. Every sensor shares one working
+ * directory and per-check timeout. `intervalMs` is the shortest sensor
+ * interval; it only feeds displays, since each sensor keeps its own cadence.
+ */
+const machineDefinitionSchema = Type.Object(
+  {
+    checkTimeoutMs: Type.Number({ minimum: 1 }),
+    cwd: Type.String({ minLength: 1 }),
+    expiresAt: Type.Optional(Type.Number()),
+    intervalMs: Type.Number({ minimum: 1 }),
+    kind: Type.Literal("machine"),
+    label: Type.String({ minLength: 1 }),
+    machine: machineWatchDefSchema,
+  },
+  { additionalProperties: false }
+);
+
 export const watchDefinitionSchema = Type.Union([
   untilDefinitionSchema,
   recurringDefinitionSchema,
+  machineDefinitionSchema,
 ]);
 
 export type WatchDefinition = DeepReadonly<
@@ -94,6 +114,7 @@ export type RecurringDefinition = Extract<
   WatchDefinition,
   { kind: "recurring" }
 >;
+export type MachineDefinition = Extract<WatchDefinition, { kind: "machine" }>;
 
 export const checkResultSchema = Type.Object(
   {
@@ -120,9 +141,63 @@ export const watchFailureSchema = Type.Union([
     },
     { additionalProperties: false }
   ),
+  Type.Object(
+    {
+      kind: Type.Literal("machine"),
+      message: Type.String({ minLength: 1 }),
+    },
+    { additionalProperties: false }
+  ),
 ]);
 
 export type WatchFailure = DeepReadonly<Static<typeof watchFailureSchema>>;
+
+const machineViaSchema = Type.Union([
+  Type.Object(
+    { kind: Type.Literal("initial") },
+    { additionalProperties: false }
+  ),
+  Type.Object(
+    { kind: Type.Literal("sensor"), sensor: Type.String() },
+    { additionalProperties: false }
+  ),
+  Type.Object({ kind: Type.Literal("after") }, { additionalProperties: false }),
+]);
+
+/** The step interpreter's JSON snapshot, as persisted in watch facts. */
+const machineSnapshotSchema = Type.Object(
+  {
+    enteredAt: Type.Number(),
+    history: Type.Array(
+      Type.Object(
+        {
+          enteredAt: Type.Number(),
+          state: Type.String(),
+          via: machineViaSchema,
+        },
+        { additionalProperties: false }
+      )
+    ),
+    state: Type.String(),
+    version: Type.Literal(1),
+  },
+  { additionalProperties: false }
+);
+
+/**
+ * Runtime facts of a machine watch. `sensorDueAt` holds one due time per
+ * sensor the current state listens to; a resumed watch checks overdue
+ * sensors at once.
+ */
+export const machineFactsSchema = Type.Object(
+  {
+    sensorDueAt: Type.Record(Type.String(), Type.Number()),
+    snapshot: machineSnapshotSchema,
+  },
+  { additionalProperties: false }
+);
+
+export type MachineFacts = DeepReadonly<Static<typeof machineFactsSchema>>;
 
 export const watchFactsSchema = Type.Object(
   {
@@ -134,6 +209,8 @@ export const watchFactsSchema = Type.Object(
     id: Type.String({ minLength: 1 }),
     lastCheckedAt: Type.Optional(Type.Number()),
     lastResult: Type.Optional(checkResultSchema),
+    /** Present only on machine watches, after their first step. */
+    machine: Type.Optional(machineFactsSchema),
     missedTicks: Type.Number({ minimum: 0 }),
     nextDueAt: Type.Number(),
     reloads: Type.Number({ minimum: 0 }),
@@ -151,11 +228,24 @@ export interface WatchActorInput {
 
 export type WatchContext = WatchActorInput;
 
+/** The single shell gate of an until or recurring watch. Machine sensors are not gates. */
 export const gateOf = (definition: WatchDefinition): ShellGate | undefined =>
-  definition.gate;
+  definition.kind === "machine" ? undefined : definition.gate;
 
+/** Machine watches route each entry action on its own; the receipt reports agent. */
 export const wakeOf = (definition: WatchDefinition): "agent" | "notify" =>
   definition.kind === "until" ? definition.wake : "agent";
+
+/**
+ * The text telemetry hashes for a watch. Machine watches hash their sensor
+ * conditions in definition order, so the hash groups identical machines.
+ */
+export const conditionTextOf = (definition: WatchDefinition): string =>
+  definition.kind === "machine"
+    ? Object.entries(definition.machine.sensors)
+        .map(([name, sensor]) => `${name}\u0000${sensor.condition}`)
+        .join("\u0001")
+    : (definition.gate?.command ?? "");
 
 export const expiresAtOf = (definition: WatchDefinition): number | undefined =>
   definition.expiresAt;
@@ -165,8 +255,9 @@ export const PHASE_SHARE = 0.2;
 /** Each due time moves by up to this share of the interval either way. */
 export const TICK_JITTER_SHARE = 0.1;
 
+/** Machine watches never jitter: their sensors and timers keep exact times. */
 const jittered = (definition: WatchDefinition): boolean =>
-  definition.jitter !== false;
+  definition.kind !== "machine" && definition.jitter !== false;
 
 /** Stable per-watch offset in [0, 20%) of the interval, from the watch id. */
 export const phaseOffsetMs = (
@@ -187,7 +278,7 @@ export const firstDueAt = (
   startedAt: number,
   jitter: UntilJitter = systemJitter
 ): number =>
-  definition.kind === "until" || definition.first === "now"
+  definition.kind !== "recurring" || definition.first === "now"
     ? startedAt
     : startedAt + definition.intervalMs + phaseOffsetMs(definition, id, jitter);
 
