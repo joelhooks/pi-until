@@ -1034,7 +1034,7 @@ export default function piUntil(
     syncSessionActivity(ctx);
     if (isShortLived(ctx)) {
       throw new Error(
-        "pi-until requires a long-lived interactive or RPC Pi process"
+        "pi-until requires a long-lived interactive or RPC Pi process: this one exits after its answer, so a watch would never fire. Wait for a short job inside this run, or arm host_watch, which mails the owner after this Pi is gone"
       );
     }
     if (activeWatches().length >= MAX_ACTIVE_WATCHES) {
