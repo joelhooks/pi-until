@@ -162,7 +162,8 @@ export const pendingWatchSummaries = (entries: readonly SessionEntry[]) => {
         });
       }
     } else if (
-      entry.customType === "pi-until-finished" &&
+      (entry.customType === "pi-until-finished" ||
+        entry.customType === "pi-until-cancelled") &&
       typeof entry.data === "object" &&
       entry.data !== null &&
       "id" in entry.data &&
