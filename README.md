@@ -290,7 +290,13 @@ Each local watch can cover one inherited watch. It must match the command, worki
 
 After matching, Pi warns about unmatched watches of the same kind that share a label, command or instruction. It remembers covered ids only in memory, not as finished work. Ordinary reloads and reopens without a handoff preserve distinct watch ids.
 
-Uncertain and manual wake recovery is at-least-once. V3 watch journals remain rollback-readable; wakes and transfer metadata have separate entries. See [the durable lifecycle contract](.brain/projects/pi-until-reload-survival.svx) for retention, limits, and the zero-model-call proof.
+Uncertain and manual wake recovery is at-least-once. V3 watch journals remain rollback-readable; wakes and transfer metadata have separate entries. See [the durable lifecycle contract](.brain/projects/pi-until-reload-survival.svx) for the shutdown and signal rules.
+
+| Setting | Default | What it controls |
+| --- | --- | --- |
+| `PI_UNTIL_HANDOFF_WAIT_MS` | 30 minutes | How long a successor visibly waits before it only watches the directory |
+| `PI_UNTIL_HANDOFF_RETENTION_MS` | 7 days | How long an unclaimed handoff file is kept |
+| `PI_UNTIL_HANDOFF_RECEIPT_RETENTION_MS` | 180 days | How long an ownership receipt is kept when its watches have no expiry |
 
 ## Telemetry
 
