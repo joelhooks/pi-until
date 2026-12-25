@@ -12,7 +12,7 @@ npm run check
 npm run pack:dry
 ```
 
-Node is `24.18.0` or newer. Maintainers and CI use npm `11.16.0` (the `packageManager` field); any modern npm can install the package, so consumers get no npm pin. Never Bun. Dependencies are exact-pinned. `npm run check` discovers npm's bundled v4 and the repository's v3 for real mixed-observer tests; missing modules produce a loud coverage warning rather than a silent skip.
+Node is `24.22.1` or newer. Maintainers and CI use npm `11.16.0` (the `packageManager` field); any modern npm can install the package, so consumers get no npm pin. Never Bun. Dependencies are exact-pinned. `npm run check` discovers npm's bundled v4 and the repository's v3 for real mixed-observer tests; missing modules produce a loud coverage warning rather than a silent skip.
 
 ## Architecture
 
