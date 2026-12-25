@@ -440,33 +440,69 @@ it("shows old claimed payloads without deleting them", async () => {
   });
   expect(await readFile(file, "utf-8")).toBe("inspection fixture");
 });
-it("keeps a passive late watcher after the visible wait", async () => {
-  const { directory, session, data, handoff } = await setup();
-  const extension = loadExtension(session, {
-    handoff: { ...handoff, waitMs: 10 },
-  });
-  extensions.push(extension);
-  const { ctx, notify, setStatus } = session.context();
-  await extension.sessionStart("startup", ctx);
-  await vi.waitFor(() =>
-    expect(notify).toHaveBeenCalledWith(
-      expect.stringContaining("nothing to adopt"),
-      "warning"
-    )
-  );
-  expect(setStatus).toHaveBeenCalledWith(
-    "pi-until-handoff",
-    expect.stringContaining("watching for a late handoff")
-  );
-  await publishHandoff(directory, data);
-  await vi.waitFor(async () =>
-    expect(await listed(extension, session)).toEqual(["watch"])
-  );
-  expect(notify).toHaveBeenCalledWith(
-    expect.stringContaining("late handoff"),
-    "info"
-  );
-});
+it.each(["none", "same", "other cwd"])(
+  "keeps a passive late watcher after the visible wait (local: %s)",
+  async (replacement) => {
+    const { directory, session, data, handoff } = await setup();
+    const clock = new SimulatedClock();
+    clock.set(Date.now());
+    const extension = loadExtension(session, {
+      clock,
+      handoff: { ...handoff, waitMs: 10 },
+    });
+    extensions.push(extension);
+    const { ctx, notify, setStatus } = session.context();
+    await extension.sessionStart("startup", ctx);
+    await vi.waitFor(() =>
+      expect(notify).toHaveBeenCalledWith(
+        expect.stringContaining("nothing to adopt"),
+        "warning"
+      )
+    );
+    expect(setStatus).toHaveBeenCalledWith(
+      "pi-until-handoff",
+      expect.stringContaining("watching for a late handoff")
+    );
+    clock.increment(10);
+    const local =
+      replacement === "none"
+        ? undefined
+        : receiptOf(
+            await extension.tool(
+              "arm",
+              {
+                action: "start",
+                condition: "false",
+                cwd: replacement === "same" ? tmpdir() : directory,
+                checkTimeoutSeconds: 1,
+                intervalSeconds: 60,
+              },
+              new AbortController().signal,
+              undefined,
+              ctx
+            )
+          );
+    await publishHandoff(directory, data);
+    await vi.waitFor(() =>
+      expect(notify).toHaveBeenCalledWith(
+        expect.stringContaining("late handoff arrived"),
+        "info"
+      )
+    );
+    const ids = await listed(extension, session);
+    expect(ids.sort()).toEqual(
+      [
+        ...(local ? [local.id] : []),
+        ...(replacement === "same" ? [] : ["watch"]),
+      ].sort()
+    );
+    if (replacement === "other cwd")
+      expect(notify).toHaveBeenCalledWith(
+        expect.stringContaining("kept both"),
+        "warning"
+      );
+  }
+);
 it("refuses a primary binding for a different startup session", async () => {
   const { directory, session, data, handoff } = await setup();
   const extension = loadExtension(session, {

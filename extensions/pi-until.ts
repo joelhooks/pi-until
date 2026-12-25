@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type {
   ExtensionAPI,
@@ -163,6 +164,84 @@ const followUpMarkerSchema = Type.Object(
 interface WatchRecord {
   readonly actor: WatchActor;
 }
+
+const overdueGuidance = (deadline: string) =>
+  `Handoff overdue (due ${deadline}). The snapshot watches are not running here under their old ids. The snapshot can include watches the old Pi had cancelled or finished. Check local watches first. You may re-arm missing watches you still want once you confirm the old Pi is gone.`;
+
+// Ignore display labels and capture provenance, not execution settings or
+// payloads. A shorter-lived replacement cannot cover the inherited work.
+const watchWork = (
+  definition: Exclude<WatchDefinition, { kind: "machine" }>
+) => {
+  const { kind } = definition;
+  const cadence = {
+    intervalMs: definition.intervalMs,
+    jitter: definition.jitter ?? true,
+    gate: definition.gate,
+  };
+  if (kind === "until") return { kind, ...cadence, wake: definition.wake };
+  const { instruction, quickRef, contextRefs } = definition.snapshot;
+  return { kind, ...cadence, instruction, quickRef, contextRefs };
+};
+
+// Compare scheduled ticks, not the unjittered cadence anchors. A pending
+// delivery is owed now, and overdue work runs now, not hours ago.
+const nextTick = (
+  { definition, facts }: PersistedWatch,
+  jitter: UntilJitter,
+  now: number
+) => {
+  if (facts.deliveryPending) return now;
+  return Math.max(now, dueAt(definition, facts, jitter));
+};
+
+const keepsSchedule = (
+  local: WatchActorInput,
+  incoming: PersistedWatch,
+  jitter: UntilJitter,
+  now: number
+) => {
+  const { definition } = incoming;
+  const due = nextTick(local, jitter, now);
+  const drift = due - nextTick(incoming, jitter, now);
+  const end = local.definition.expiresAt ?? Infinity;
+  // A later cadence needs that much more life, or the last tick is lost.
+  return (
+    due < end &&
+    drift <= DEFAULT_HANDOFF_WAIT_MS &&
+    (definition.kind !== "recurring" || end >= definition.expiresAt + drift)
+  );
+};
+
+// Only decides whether to warn. A re-armed gate often gains a new cursor and an
+// instruction gets reworded, so one shared part is enough.
+const sharesTask = (left: WatchDefinition, right: WatchDefinition) => {
+  const command = conditionTextOf(left);
+  return (
+    left.label === right.label ||
+    (command !== "" && command === conditionTextOf(right)) ||
+    (left.kind === "recurring" &&
+      right.kind === "recurring" &&
+      left.snapshot.instruction === right.snapshot.instruction)
+  );
+};
+
+const coversInheritedWatch = (
+  local: WatchActorInput,
+  incoming: PersistedWatch,
+  jitter: UntilJitter,
+  now: number
+) =>
+  // The earliest machine sensor cannot stand in for every sensor or state timer.
+  incoming.definition.kind !== "machine" &&
+  local.definition.kind === incoming.definition.kind &&
+  keepsSchedule(local, incoming, jitter, now) &&
+  (local.definition.expiresAt ?? Infinity) >=
+    (incoming.definition.expiresAt ?? Infinity) &&
+  isDeepStrictEqual(
+    watchWork(local.definition),
+    watchWork(incoming.definition)
+  );
 
 interface SuccessorWait {
   readonly controller: AbortController;
@@ -496,6 +575,8 @@ export default function piUntil(
 ) {
   const watches = new Map<string, WatchRecord>();
   const terminalReceipts: WatchReceipt[] = [];
+  /** Inherited ids a local watch already covers; never offer them again. */
+  const covered = new Set<string>();
   let currentContext: ExtensionContext | undefined;
   let indicatorMounted = false;
   let requestIndicatorRender: (() => void) | undefined;
@@ -673,7 +754,11 @@ export default function piUntil(
       wake: receipt.wake,
       watchKind: receipt.kind,
     });
-    if (receipt.status === "cancelled") return;
+    if (receipt.status === "cancelled") {
+      // Not a finished receipt; it only keeps the id out of later inventories.
+      pi.appendEntry("pi-until-cancelled", { id: receipt.id });
+      return;
+    }
     pi.appendEntry("pi-until-finished", receipt);
 
     if (definition.kind === "recurring") {
@@ -954,11 +1039,22 @@ export default function piUntil(
       predecessorId: handoffWait.predecessorId,
       deadline: new Date(handoffWait.deadline).toISOString(),
       phase: handoffWait.phase,
+      overdue: handoffWait.phase === "watching",
+      rearm:
+        handoffWait.phase === "watching" ? "confirm-predecessor-gone" : "wait",
+      activeHere: false,
       // The predecessor may still change its watches. These ids describe the
       // fork snapshot only; the actual handoff remains the restoration authority.
       watches: pendingWatchSummaries(
         currentContext?.sessionManager.getBranch() ?? []
-      ).filter((watch) => !watches.has(watch.id)),
+      ).filter(
+        (watch) =>
+          !watches.has(watch.id) &&
+          !covered.has(watch.id) &&
+          (handoffWait?.phase !== "watching" ||
+            watch.expiresAt === undefined ||
+            Date.parse(watch.expiresAt) > clock.now())
+      ),
     };
   };
   const listWithArbiter = (receipts: readonly WatchReceipt[]): string => {
@@ -979,14 +1075,18 @@ export default function piUntil(
       pending === null
         ? undefined
         : [
-            "Handoff pending; do not re-arm these watches. Snapshot inventory (not active here):",
+            pending.overdue
+              ? overdueGuidance(pending.deadline)
+              : "Handoff pending; do not re-arm these watches. Snapshot inventory (not active here):",
             ...pending.watches.map(
               (watch) =>
                 `- ${watch.id} (${watch.label}); watch deadline ${watch.expiresAt ?? "none"}; handoff deadline ${pending.deadline}`
             ),
             ...(pending.watches.length === 0
               ? [
-                  "Watch ids are not available in this fork snapshot; waiting for the predecessor's handoff.",
+                  pending.overdue
+                    ? "Watch ids are not available in this fork snapshot."
+                    : "Watch ids are not available in this fork snapshot; waiting for the predecessor's handoff.",
                 ]
               : []),
           ].join("\n");
@@ -1186,7 +1286,43 @@ export default function piUntil(
       unfinishedWatches(record, ctx.sessionManager.getBranch()),
       now
     );
-    const pending = resumable.filter((watch) => !watches.has(watch.facts.id));
+    // Only transfers compare work. Ordinary reopen and reload preserve every
+    // distinct id. Reserve exact ids first, then match the rest one-to-one.
+    const inheritedIds = new Set(resumable.map((watch) => watch.facts.id));
+    const replacements =
+      record.handoff === undefined
+        ? []
+        : activeWatches()
+            .map((active) => active.actor.getSnapshot().context)
+            .filter((local) => !inheritedIds.has(local.facts.id));
+    const pending = resumable.filter((watch) => {
+      if (watches.has(watch.facts.id) || covered.has(watch.facts.id))
+        return false;
+      const index = replacements.findIndex((candidate) =>
+        coversInheritedWatch(candidate, watch, jitter, now)
+      );
+      const local = replacements[index];
+      if (!local) return true;
+      replacements.splice(index, 1);
+      covered.add(watch.facts.id);
+      ctx.ui.notify(
+        `Skipped ${watch.facts.id} from handoff; local ${local.facts.id} already covers it.`,
+        "info"
+      );
+      return false;
+    });
+    for (const watch of pending)
+      if (
+        replacements.some(
+          (candidate) =>
+            candidate.definition.kind === watch.definition.kind &&
+            sharesTask(candidate.definition, watch.definition)
+        )
+      )
+        ctx.ui.notify(
+          `Handoff ${watch.facts.id} differs from local work; kept both. Check list for duplicates.`,
+          "warning"
+        );
     // Journal consumption before actors can emit a follow-up. A transfer's
     // private suspension was already appended to this session, never its parent.
     pi.appendEntry(RESUME_INTENDED_ENTRY_TYPE, {
@@ -1585,7 +1721,9 @@ export default function piUntil(
         candidates,
         clock.now()
       );
-      const pending = resumable.filter((watch) => !watches.has(watch.facts.id));
+      const pending = resumable.filter(
+        (watch) => !watches.has(watch.facts.id) && !covered.has(watch.facts.id)
+      );
       if (
         record === undefined ||
         (pending.length === 0 &&
@@ -1593,6 +1731,8 @@ export default function piUntil(
       ) {
         let detail = "";
         if (expired.length > 0) detail = ` (${expired.length} expired)`;
+        else if (resumable.some((watch) => covered.has(watch.facts.id)))
+          detail = " (already active or covered)";
         else if (resumable.length > 0) detail = " (already active)";
         ctx.ui.notify(
           `No suspended pi-until watches to resume${detail}`,
@@ -1707,6 +1847,7 @@ export default function piUntil(
         (watch) =>
           !watches.has(watch.facts.id) &&
           !finished.has(watch.facts.id) &&
+          !covered.has(watch.facts.id) &&
           (watch.definition.expiresAt === undefined ||
             watch.definition.expiresAt > now)
       )
@@ -1782,7 +1923,7 @@ export default function piUntil(
           );
           ctx.ui.notify(
             watching
-              ? "pi-until: nothing to adopt yet; watching for a late handoff"
+              ? `pi-until: nothing to adopt yet; watching for a late handoff. ${overdueGuidance(new Date(waiting.deadline).toISOString())}`
               : "pi-until: nothing to adopt; late filesystem watch unavailable",
             "warning"
           );
@@ -2480,6 +2621,7 @@ export default function piUntil(
     }
     if (event.reason === "quit") removeProcessHooks?.();
     watches.clear();
+    covered.clear();
     terminalReceipts.length = 0;
     currentContext?.ui.setWidget(WIDGET_KEY, undefined);
     indicatorMounted = false;
