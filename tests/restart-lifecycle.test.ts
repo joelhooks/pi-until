@@ -45,7 +45,8 @@ const arm = async (
         action: "repeat",
         intervalSeconds: 300,
         timeoutSeconds: 3600,
-        ...(condition === undefined ? {} : { condition }),
+        // Equal lifetimes cover the drift only when the phases also match.
+        ...(condition === undefined ? {} : { condition, jitter: false }),
         instruction: "Inspect fresh fixtures",
         quickRef: "fixture",
         label: "pending fixture",

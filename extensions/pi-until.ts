@@ -170,23 +170,10 @@ const overdueGuidance = (deadline: string) =>
 
 // Ignore display labels and capture provenance, not execution settings or
 // payloads. A shorter-lived replacement cannot cover the inherited work.
-const watchWork = ({ definition, facts }: PersistedWatch) => {
+const watchWork = (
+  definition: Exclude<WatchDefinition, { kind: "machine" }>
+) => {
   const { kind } = definition;
-  if (kind === "machine") {
-    // Preserve sensor order and distinguish different paths through a machine.
-    const { cwd, checkTimeoutMs, machine } = definition;
-    return {
-      kind,
-      cwd,
-      checkTimeoutMs,
-      machine: JSON.stringify(machine),
-      history: facts.machine?.snapshot.history.map(({ state, via }) => ({
-        state,
-        via,
-      })),
-      state: facts.machine?.snapshot.state,
-    };
-  }
   const cadence = {
     intervalMs: definition.intervalMs,
     jitter: definition.jitter ?? true,
@@ -198,14 +185,14 @@ const watchWork = ({ definition, facts }: PersistedWatch) => {
 };
 
 // Compare scheduled ticks, not the unjittered cadence anchors. A pending
-// delivery is already owed even if its next anchor lies in the future.
+// delivery is owed now, and overdue work runs now, not hours ago.
 const nextTick = (
   { definition, facts }: PersistedWatch,
   jitter: UntilJitter,
   now: number
 ) => {
-  const due = dueAt(definition, facts, jitter);
-  return facts.deliveryPending ? Math.min(now, due) : due;
+  if (facts.deliveryPending) return now;
+  return Math.max(now, dueAt(definition, facts, jitter));
 };
 
 const keepsSchedule = (
@@ -214,24 +201,30 @@ const keepsSchedule = (
   jitter: UntilJitter,
   now: number
 ) => {
-  const { definition, facts } = incoming;
-  if (definition.kind === "until") return true;
-  if (definition.kind === "machine") {
-    // State deadlines run from entry, not from the fresh machine's start.
-    const state = facts.machine?.snapshot.state ?? definition.machine.initial;
-    return definition.machine.states[state]?.after === undefined;
-  }
+  const { definition } = incoming;
   const due = nextTick(local, jitter, now);
+  const drift = due - nextTick(incoming, jitter, now);
+  const end = local.definition.expiresAt ?? Infinity;
+  // A later cadence needs that much more life, or the last tick is lost.
   return (
-    due < (local.definition.expiresAt ?? Infinity) &&
-    due - nextTick(incoming, jitter, now) <= DEFAULT_HANDOFF_WAIT_MS
+    due < end &&
+    drift <= DEFAULT_HANDOFF_WAIT_MS &&
+    (definition.kind !== "recurring" || end >= definition.expiresAt + drift)
   );
 };
 
-const taskOf = (definition: WatchDefinition) =>
-  definition.kind === "recurring"
-    ? definition.snapshot.instruction
-    : conditionTextOf(definition);
+// Only decides whether to warn. A re-armed gate often gains a new cursor and an
+// instruction gets reworded, so one shared part is enough.
+const sharesTask = (left: WatchDefinition, right: WatchDefinition) => {
+  const command = conditionTextOf(left);
+  return (
+    left.label === right.label ||
+    (command !== "" && command === conditionTextOf(right)) ||
+    (left.kind === "recurring" &&
+      right.kind === "recurring" &&
+      left.snapshot.instruction === right.snapshot.instruction)
+  );
+};
 
 const coversInheritedWatch = (
   local: WatchActorInput,
@@ -239,11 +232,16 @@ const coversInheritedWatch = (
   jitter: UntilJitter,
   now: number
 ) =>
+  // The earliest machine sensor cannot stand in for every sensor or state timer.
+  incoming.definition.kind !== "machine" &&
   local.definition.kind === incoming.definition.kind &&
   keepsSchedule(local, incoming, jitter, now) &&
   (local.definition.expiresAt ?? Infinity) >=
     (incoming.definition.expiresAt ?? Infinity) &&
-  isDeepStrictEqual(watchWork(local), watchWork(incoming));
+  isDeepStrictEqual(
+    watchWork(local.definition),
+    watchWork(incoming.definition)
+  );
 
 interface SuccessorWait {
   readonly controller: AbortController;
@@ -1318,7 +1316,7 @@ export default function piUntil(
         replacements.some(
           (candidate) =>
             candidate.definition.kind === watch.definition.kind &&
-            taskOf(candidate.definition) === taskOf(watch.definition)
+            sharesTask(candidate.definition, watch.definition)
         )
       )
         ctx.ui.notify(
@@ -1733,6 +1731,8 @@ export default function piUntil(
       ) {
         let detail = "";
         if (expired.length > 0) detail = ` (${expired.length} expired)`;
+        else if (resumable.some((watch) => covered.has(watch.facts.id)))
+          detail = " (already active or covered)";
         else if (resumable.length > 0) detail = " (already active)";
         ctx.ui.notify(
           `No suspended pi-until watches to resume${detail}`,

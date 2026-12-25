@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 
 import { afterEach, expect, it, vi } from "vitest";
 import { SimulatedClock } from "xstate";
@@ -70,7 +71,7 @@ const recurring = (
   startedAt: number,
   intervalMs: number,
   expiresAt: number
-): WatchDefinition => ({
+): Extract<WatchDefinition, { kind: "recurring" }> => ({
   kind: "recurring",
   label: "digest",
   first: "afterInterval",
@@ -99,11 +100,12 @@ const load = (
   session: FakeSession,
   clock: SimulatedClock,
   directory: string,
-  predecessorId?: string
+  predecessorId?: string,
+  runCheck = never
 ) => {
   const ext = loadExtension(session, {
     clock,
-    runCheck: never,
+    runCheck,
     handoff: {
       directory,
       waitMs: 20,
@@ -122,10 +124,10 @@ const watching = async (s: Owner, predecessorId = "parent") => {
     });
   });
 };
-const overdue = async (session = new FakeSession()) => {
+const overdue = async (session = new FakeSession(), runCheck = never) => {
   const clock = new SimulatedClock();
   clock.set(Date.now());
-  const s = load(session, clock, await dir(), "parent");
+  const s = load(session, clock, await dir(), "parent", runCheck);
   await s.ext.sessionStart("startup", s.ctx);
   await watching(s);
   return s;
@@ -285,7 +287,8 @@ it("allows exactly 30 minutes of recurring drift even with a shorter test wait",
       quickRef: "q",
       jitter: false,
       intervalSeconds: 3600,
-      timeoutSeconds: 7200,
+      // 30 minutes longer, so the later cadence still covers the last tick.
+      timeoutSeconds: 9000,
     })
   );
   await publish(s, [
@@ -380,6 +383,14 @@ it("does not revive a covered id on manual resume or mark it finished", async ()
   await resume("", s.ctx);
   const { running } = await list(s.ext, s.session);
   expect(running).toEqual([local.id]);
+  await call(s.ext, s.session, { action: "cancel", id: local.id });
+  await resume("", s.ctx);
+  expect(s.notify).toHaveBeenLastCalledWith(
+    expect.stringContaining("already active or covered"),
+    "warning"
+  );
+  const afterCancel = await list(s.ext, s.session);
+  expect(afterCancel.running).toEqual([]);
   expect(s.ext.appendEntry).not.toHaveBeenCalledWith(
     "pi-until-finished",
     expect.anything()
@@ -449,5 +460,191 @@ it.each(["reload", "quit"] as const)(
     );
     const { running } = await settled(next);
     expect(running).toEqual([first.id, second.id, local.id].sort());
+  }
+);
+
+it.each([
+  { kind: "until", delay: 15, life: 25 },
+  { kind: "machine", delay: 15, life: 25 },
+  // Even matching the next check cannot establish machine equivalence.
+  { kind: "machine", delay: 60, life: 120 },
+] as const)(
+  "keeps the inherited hourly $kind check due in $delay minutes with $life minutes left",
+  async ({ kind, delay, life }) => {
+    let ready = false;
+    const s = await overdue(new FakeSession(), async () => ({
+      code: ready ? 0 : 1,
+      killed: false,
+    }));
+    const now = s.clock.now();
+    const expiresAt = now + life * MIN;
+    const nextDueAt = now + delay * MIN;
+    const enteredAt = now - 10 * HOUR;
+    const common = { cwd: tmpdir(), timeoutSeconds: life * 60 };
+    let inherited: PersistedWatch;
+    if (kind === "until") {
+      await call(s.ext, s.session, {
+        action: "start",
+        ...common,
+        condition: "secret-cmd",
+        intervalSeconds: 3600,
+        jitter: false,
+      });
+      inherited = watchOf(
+        until({ intervalMs: HOUR, jitter: false, expiresAt }),
+        "old",
+        enteredAt,
+        { attempts: 10, nextDueAt }
+      );
+    } else {
+      const machine = {
+        id: "trip",
+        initial: "home",
+        sensors: { left: { condition: "secret-left", intervalSeconds: 3600 } },
+        states: {
+          home: { on: { left: "away" } },
+          away: { final: true as const, entry: [{ wake: "they left" }] },
+        },
+      };
+      await call(s.ext, s.session, {
+        action: "machine",
+        ...common,
+        definition: structuredClone(machine),
+      });
+      inherited = watchOf(
+        {
+          kind,
+          label: "trip",
+          checkTimeoutMs: 30000,
+          cwd: tmpdir(),
+          expiresAt,
+          intervalMs: HOUR,
+          machine,
+        },
+        "old",
+        enteredAt,
+        {
+          nextDueAt,
+          machine: {
+            sensorDueAt: { left: nextDueAt },
+            snapshot: {
+              enteredAt,
+              history: [{ enteredAt, state: "home", via: { kind: "initial" } }],
+              state: "home",
+              version: 1,
+            },
+          },
+        }
+      );
+    }
+    await publish(s, [inherited]);
+    const { running } = await settled(s);
+    expect(running).toHaveLength(2);
+    expect(s.notify).toHaveBeenCalledWith(
+      expect.stringContaining("kept both"),
+      "warning"
+    );
+    ready = true;
+    s.clock.increment(delay * MIN);
+    await vi.waitFor(() =>
+      expect(
+        s.ext.messages.some(({ message }) =>
+          message.content.includes(kind === "until" ? "succeeded" : "they left")
+        )
+      ).toBe(true)
+    );
+  }
+);
+
+it("counts overdue checks as due now when comparing a local monitor", async () => {
+  const s = await overdue();
+  const local = await arm(s);
+  await publish(s, [watchOf(until(), "old", s.clock.now() - 4 * HOUR)]);
+  const { running } = await settled(s);
+  expect(running).toEqual([local.id]);
+});
+
+it("keeps both inherited hourly ticks when the replacement outlives them by less than its drift", async () => {
+  const s = await overdue();
+  const now = s.clock.now();
+  await call(s.ext, s.session, {
+    action: "repeat",
+    instruction: "secret-instruction",
+    quickRef: "q",
+    jitter: false,
+    intervalSeconds: 3600,
+    timeoutSeconds: 106 * 60,
+  });
+  await publish(s, [
+    watchOf(
+      recurring(now - 5 * HOUR, HOUR, now + 105 * MIN),
+      "old",
+      now - 5 * HOUR,
+      { nextDueAt: now + 40 * MIN }
+    ),
+  ]);
+  await settled(s);
+  // The inherited watch ticks at +40 and +100, the replacement at +60.
+  const advance = async (minutes: number) => {
+    s.clock.increment(minutes * MIN);
+    // Let the fake Pi acknowledge the wake before settling its turn.
+    await setImmediate();
+    await s.ext.agentSettled(s.ctx);
+  };
+  await advance(40);
+  await advance(20);
+  await advance(40);
+  const ticks = s.ext.messages.filter(
+    ({ message }) =>
+      message.content.includes("## Instruction") &&
+      message.content.includes("Watch: `old`")
+  );
+  expect(ticks).toHaveLength(2);
+});
+
+it.each(["reworded instruction", "new cursor"])(
+  "warns about a likely duplicate with a %s",
+  async (change) => {
+    const s = await overdue();
+    const now = s.clock.now();
+    const label = "build log";
+    const gate = {
+      command: "secret-cmd",
+      cwd: tmpdir(),
+      checkTimeoutMs: 30000,
+    };
+    const common = { label, cwd: gate.cwd };
+    let inherited: WatchDefinition;
+    if (change === "new cursor") {
+      await call(s.ext, s.session, {
+        action: "start",
+        ...common,
+        condition: "secret-cmd --after 42",
+        intervalSeconds: 60,
+      });
+      inherited = until({ label });
+    } else {
+      await call(s.ext, s.session, {
+        action: "repeat",
+        ...common,
+        condition: gate.command,
+        instruction: "reworded",
+        quickRef: "q",
+        jitter: false,
+        intervalSeconds: 3600,
+        timeoutSeconds: 7200,
+      });
+      inherited = { ...recurring(now, HOUR, now + 2 * HOUR), label, gate };
+    }
+    await publish(s, [watchOf(inherited, "old", now)]);
+    const { running } = await settled(s);
+    expect(running).toHaveLength(2);
+    expect(s.notify).toHaveBeenCalledWith(
+      expect.stringContaining("kept both"),
+      "warning"
+    );
+    expect(JSON.stringify(s.notify.mock.calls)).not.toMatch(
+      /secret-cmd|reworded|secret-instruction/u
+    );
   }
 );
