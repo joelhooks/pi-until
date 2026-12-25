@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type {
   ExtensionAPI,
@@ -164,7 +165,45 @@ interface WatchRecord {
   readonly actor: WatchActor;
 }
 
+const overdueGuidance = (deadline: string) =>
+  `Handoff overdue (due ${deadline}). The snapshot watches are not running here under their old ids. Check local watches first. You may re-arm missing watches once you confirm the old Pi is gone.`;
+
+// Ignore display labels and capture provenance, not execution settings or
+// payloads. A shorter-lived replacement cannot cover the inherited work.
+const watchWork = ({ definition, facts }: PersistedWatch) => {
+  const { kind } = definition;
+  if (kind === "machine") {
+    // Preserve sensor order and distinguish different paths through a machine.
+    const { cwd, checkTimeoutMs, machine } = definition;
+    return {
+      kind,
+      cwd,
+      checkTimeoutMs,
+      machine: JSON.stringify(machine),
+      history: facts.machine?.snapshot.history.map(({ state, via }) => ({
+        state,
+        via,
+      })),
+      state: facts.machine?.snapshot.state,
+    };
+  }
+  const cadence = {
+    intervalMs: definition.intervalMs,
+    jitter: definition.jitter ?? true,
+    gate: definition.gate,
+  };
+  if (kind === "until") return { kind, ...cadence, wake: definition.wake };
+  const { instruction, quickRef, contextRefs } = definition.snapshot;
+  return { kind, ...cadence, instruction, quickRef, contextRefs };
+};
+
+const coversLateWatch = (local: WatchActorInput, incoming: PersistedWatch) =>
+  (local.definition.expiresAt ?? Infinity) >=
+    (incoming.definition.expiresAt ?? Infinity) &&
+  isDeepStrictEqual(watchWork(local), watchWork(incoming));
+
 interface SuccessorWait {
+  readonly rearms: WeakSet<WatchRecord>;
   readonly controller: AbortController;
   task: Promise<void>;
   phase: "waiting" | "watching" | "finished";
@@ -954,6 +993,10 @@ export default function piUntil(
       predecessorId: handoffWait.predecessorId,
       deadline: new Date(handoffWait.deadline).toISOString(),
       phase: handoffWait.phase,
+      overdue: handoffWait.phase === "watching",
+      rearm:
+        handoffWait.phase === "watching" ? "confirm-predecessor-gone" : "wait",
+      activeHere: false,
       // The predecessor may still change its watches. These ids describe the
       // fork snapshot only; the actual handoff remains the restoration authority.
       watches: pendingWatchSummaries(
@@ -979,14 +1022,18 @@ export default function piUntil(
       pending === null
         ? undefined
         : [
-            "Handoff pending; do not re-arm these watches. Snapshot inventory (not active here):",
+            pending.overdue
+              ? overdueGuidance(pending.deadline)
+              : "Handoff pending; do not re-arm these watches. Snapshot inventory (not active here):",
             ...pending.watches.map(
               (watch) =>
                 `- ${watch.id} (${watch.label}); watch deadline ${watch.expiresAt ?? "none"}; handoff deadline ${pending.deadline}`
             ),
             ...(pending.watches.length === 0
               ? [
-                  "Watch ids are not available in this fork snapshot; waiting for the predecessor's handoff.",
+                  pending.overdue
+                    ? "Watch ids are not available in this fork snapshot."
+                    : "Watch ids are not available in this fork snapshot; waiting for the predecessor's handoff.",
                 ]
               : []),
           ].join("\n");
@@ -1050,6 +1097,7 @@ export default function piUntil(
       facts: initialFacts(definition, id, startedAt, jitter),
     };
     const record = runWatch(input);
+    if (handoffWait?.phase === "watching") handoffWait.rearms.add(record);
     const receipt = toReceipt(record, jitter);
     pi.appendEntry("pi-until-started", {
       receipt,
@@ -1186,7 +1234,40 @@ export default function piUntil(
       unfinishedWatches(record, ctx.sessionManager.getBranch()),
       now
     );
-    const pending = resumable.filter((watch) => !watches.has(watch.facts.id));
+    // Only fresh starts during the overdue phase are evidence of re-arming.
+    // Match one-to-one so one replacement cannot erase two inherited watches.
+    const rearms =
+      source === "successor" && handoffWait?.phase === "watching"
+        ? handoffWait.rearms
+        : undefined;
+    const replacements = activeWatches()
+      .filter((active) => rearms?.has(active))
+      .map((active) => active.actor.getSnapshot().context);
+    const pending = resumable.filter((watch) => {
+      if (watches.has(watch.facts.id)) return false;
+      const index = replacements.findIndex((candidate) =>
+        coversLateWatch(candidate, watch)
+      );
+      const local = replacements[index];
+      if (local) {
+        replacements.splice(index, 1);
+        ctx.ui.notify(
+          `Skipped ${watch.facts.id} from late handoff; local ${local.facts.id} already covers it.`,
+          "info"
+        );
+        return false;
+      }
+      if (
+        replacements.some(
+          (candidate) => candidate.definition.kind === watch.definition.kind
+        )
+      )
+        ctx.ui.notify(
+          `Late handoff ${watch.facts.id} differs from local work; kept both. Check list for duplicates.`,
+          "warning"
+        );
+      return true;
+    });
     // Journal consumption before actors can emit a follow-up. A transfer's
     // private suspension was already appended to this session, never its parent.
     pi.appendEntry(RESUME_INTENDED_ENTRY_TYPE, {
@@ -1732,6 +1813,7 @@ export default function piUntil(
     const controller = new AbortController();
     const waiting: SuccessorWait = {
       controller,
+      rearms: new WeakSet(),
       task: Promise.resolve(),
       phase: "waiting",
       predecessorId: binding.predecessorId,
@@ -1782,7 +1864,7 @@ export default function piUntil(
           );
           ctx.ui.notify(
             watching
-              ? "pi-until: nothing to adopt yet; watching for a late handoff"
+              ? `pi-until: nothing to adopt yet; watching for a late handoff. ${overdueGuidance(new Date(waiting.deadline).toISOString())}`
               : "pi-until: nothing to adopt; late filesystem watch unavailable",
             "warning"
           );
