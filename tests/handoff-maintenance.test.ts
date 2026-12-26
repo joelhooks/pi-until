@@ -228,20 +228,32 @@ describe("handoff storage and configuration", () => {
       "a.b!c.json",
     ]);
   });
-  it("does not write terminal requests into reload entries", () => {
+  it("writes undelivered wakes with a reload, readable by the previous v3 parser", async () => {
+    const session = new FakeSession();
+    const extension = loadExtension(session);
+    const busy = session.context({ idle: false }).ctx;
+    await extension.tool(
+      "done",
+      { action: "start", condition: "true" },
+      new AbortController().signal,
+      undefined,
+      busy
+    );
+    await vi.waitFor(() =>
+      expect(
+        extension.entries.some(
+          ({ customType }) => customType === "pi-until-finished"
+        )
+      ).toBe(true)
+    );
+    await extension.shutdown("reload", busy);
+    const record = newestSuspension(session.entries);
+    expect(record?.reason).toBe("reload");
+    expect(record?.terminalFollowUps).toHaveLength(1);
+    const core = session.entries.find((entry) => entry.id === record?.entryId);
     expect(
-      suspensionData([], Date.now(), "reload", "parent", [
-        {
-          kind: "terminal",
-          id: "wake",
-          watchId: "done",
-          dedupeKey: "terminal:done:succeeded",
-          customType: "pi-until",
-          content: "inert",
-          details: {},
-        },
-      ])
-    ).not.toHaveProperty("terminalFollowUps");
+      core?.type === "custom" && Value.Check(previousV3Schema, core.data)
+    ).toBe(true);
   });
   it.each([false, true])(
     "recovers this session's interrupted own claim (legacy: %s)",

@@ -87,15 +87,20 @@ export const renderMachineWakePacket = (
       : `The watch keeps running. Call \`until\` with \`action=status\` and \`id=${receipt.id}\` for its state and history, or \`action=cancel\` to stop it.`,
   ].join("\n");
 
+export const RECURRING_EXPIRED_HEADING = "# Recurring follow-up expired";
+export const RECURRING_EXPIRED_GUIDANCE = [
+  "This recurrence is no longer active. Do not continue its task unless the user asks.",
+  "Reading a finished watch with status or cancel drops only its queued terminal wake; list does not consume wakes, and already dispatched wakes still settle normally.",
+].join("\n");
+
 export const renderRecurringExpiredPacket = (
   snapshot: FollowUpSnapshot,
   receipt: Omit<RecurringPacketReceipt, "deliveredAt" | "nextDueAt">
 ): string =>
   [
-    "# Recurring follow-up expired",
+    RECURRING_EXPIRED_HEADING,
     "",
-    "This recurrence is no longer active. Do not continue its task unless the user asks.",
-    "Reading a finished watch with status or cancel drops only its queued terminal wake; list does not consume wakes, and already dispatched wakes still settle normally.",
+    RECURRING_EXPIRED_GUIDANCE,
     "",
     "## Quick reference",
     snapshot.quickRef,

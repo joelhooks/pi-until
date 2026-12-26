@@ -104,6 +104,20 @@ export class FakeSession {
     });
   }
 
+  /** What Pi writes to the session when it finishes a custom message. */
+  appendCustomMessage(message: SentMessage["message"]): void {
+    this.entries.push({
+      content: message.content,
+      customType: message.customType,
+      details: message.details,
+      display: message.display ?? true,
+      id: `e${this.entries.length + 1}`,
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      type: "custom_message",
+    });
+  }
+
   appendUserMessage(text: string): void {
     this.entries.push({
       id: `e${this.entries.length + 1}`,
@@ -175,6 +189,8 @@ export interface FakeExtension {
     string,
     (args: string, ctx: ExtensionContext) => Promise<void>
   >;
+  /** The registered tool, including the prompt text Pi sends to the model. */
+  readonly definition: RegisteredUntil;
   readonly emitted: EmittedEvent[];
   /** Deliver an event to the extension's `pi.events.on` listeners. */
   readonly emitToExtension: (channel: string, data: unknown) => void;
@@ -190,7 +206,21 @@ export interface FakeExtension {
     ctx?: ExtensionContext
   ) => Promise<void>;
   readonly telemetry: TelemetryEventInput[];
+  /** Pi starts a message, whichever extension instance sent it. */
+  readonly startMessage: (
+    sent: SentMessage,
+    ctx: ExtensionContext
+  ) => Promise<void>;
   readonly tool: UntilToolExecute;
+}
+
+export interface RegisteredUntil {
+  readonly description: string;
+  readonly execute: UntilToolExecute;
+  readonly executionMode?: string;
+  readonly parameters: unknown;
+  readonly promptGuidelines?: readonly string[];
+  readonly promptSnippet?: string;
 }
 
 /** Instantiate the extension against a fake Pi bound to `session`. */
@@ -212,6 +242,7 @@ export const loadExtension = (
   >();
   const handlers = new Map<string, SessionHandler>();
   let tool: UntilToolExecute | undefined;
+  let registered: RegisteredUntil | undefined;
   let lastContext = session.context().ctx;
 
   const appendEntry = vi.fn((customType: string, data: CustomEntry["data"]) => {
@@ -274,7 +305,8 @@ export const loadExtension = (
         commands.set(name, definition.handler);
       }
     ),
-    registerTool: vi.fn((definition: { execute: UntilToolExecute }) => {
+    registerTool: vi.fn((definition: RegisteredUntil) => {
+      registered = definition;
       tool = async (toolCallId, params, signal, onUpdate, context) => {
         lastContext = context;
         return definition.execute(
@@ -307,7 +339,7 @@ export const loadExtension = (
     },
   });
 
-  if (!tool) {
+  if (!tool || !registered) {
     throw new Error("until tool was not registered");
   }
 
@@ -317,22 +349,25 @@ export const loadExtension = (
   };
   const shutdownContext = session.context().ctx;
 
+  const startMessage: FakeExtension["startMessage"] = (sent, ctx) =>
+    emit(
+      {
+        message: {
+          ...sent.message,
+          display: sent.message.display ?? true,
+          role: "custom",
+          timestamp: Date.now(),
+        },
+        type: "message_start",
+      },
+      ctx
+    );
+
   return {
     acknowledgeMessage: async (index, ctx) => {
       const sent = messages[index];
       if (sent === undefined) throw new Error(`unknown sent message: ${index}`);
-      await emit(
-        {
-          message: {
-            ...sent.message,
-            display: sent.message.display ?? true,
-            role: "custom",
-            timestamp: Date.now(),
-          },
-          type: "message_start",
-        },
-        ctx
-      );
+      await startMessage(sent, ctx);
     },
     agentSettled: (ctx) => emit({ type: "agent_settled" }, ctx),
     agentStart: (ctx) => emit({ type: "agent_start" }, ctx),
@@ -348,6 +383,7 @@ export const loadExtension = (
       ),
     compactionStart: (ctx, reason = "manual") =>
       emit({ reason, type: "session_before_compact" }, ctx),
+    definition: registered,
     emitted,
     emitToExtension: (channel, data) => {
       for (const listener of listeners.get(channel) ?? []) listener(data);
@@ -358,6 +394,7 @@ export const loadExtension = (
     sessionStart: (reason, ctx) => emit({ reason, type: "session_start" }, ctx),
     shutdown: (reason, ctx) =>
       emit({ reason, type: "session_shutdown" }, ctx ?? shutdownContext),
+    startMessage,
     telemetry,
     tool,
   };

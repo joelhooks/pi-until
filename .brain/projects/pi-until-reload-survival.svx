@@ -3,7 +3,7 @@ title: pi-until session lifecycle and delivery arbitration
 type: project
 status: active
 created: 2026-08-27
-updated: 2026-12-19
+updated: 2026-12-26
 tags: [pi-until, pi-extension, xstate, reload, recurrence, telemetry, compaction, machine-watch]
 ---
 
@@ -57,12 +57,30 @@ Compaction inside an agent run needs no hold: threshold, overflow, and between-t
 
 An acknowledgement timeout is uncertainty, not proof that Pi rejected the message. Sending another follow-up at that point could stack agent turns.
 
+### Combined wakes (2026-12-26)
+
+Ten watches that finished during a long run used to cost ten turns. One dispatch now takes every queued finished-watch wake, oldest first, up to 32,000 characters. Ticks and other extensions' requests go alone. A wake that rides past one of them costs it no turn. A retry takes only what was lost with it, so repeated losses can't keep a tick waiting.
+
+The message is rendered at dispatch, so each age is right at delivery. Shared advice is found by its known opening text, not by a new field. The persisted follow-up schema is strict: an older reader drops every saved wake in an entry that has a field it doesn't know.
+
+### Wakes across `/reload` (2026-12-26)
+
+Until this date a finished-watch wake that was queued, or sent but not started, was lost at `/reload`. The desk ruled that a lost wake is worse than a duplicate. The reload now writes undelivered wakes to the extra suspension entry, as quit does.
+
+- Queued and never sent: the new instance delivers it as usual.
+- Sent but not started: Pi's own queue outlives a reload and may still start the old copy. The new arbiter starts in `startUncertain` with that message active. If the old copy starts, nothing more is sent. If a run settles without it, or 120 seconds pass on an idle session, it goes again. The one-retry limit carries over.
+- `pi-until-wakes-sent` names the sent ones. It is a separate entry for the same strict-schema reason.
+- The receipts come back with the wakes, so `status` and `cancel` still find the watch and drop its wake. State wakes of a machine watch are the exception once it finishes: both leave them queued, because they hold an instruction the receipt doesn't show.
+- A reload that interrupts startup restoration leaves the quit entry in charge. A handoff claim caught mid-reload stays on disk and the next instance adopts from it. Only work already restored or adopted goes into the reload entry.
+
+Pi's `/reload` command refuses while a response streams or it compacts. Pi 1.11.0's `AgentSession.reload()` refuses too; 0.87.1, our dev pin, does not. So on installed Pi a sent wake meets a reload only between runs: Pi starts a message sent at `agent_settled` after every handler has run, and a later handler can reload first. A message Pi lost is the other case. `tests/reload-wakes.test.ts` runs both a reload during a run and one at `agent_settled` in a real Pi session, and the old copy starts once. The two during-a-run tests need a new route when the pin moves.
+
 ## Machine watches (2026-12-19)
 
 `action: "machine"` adds a third watch kind to the same watch actor, not a separate registry. Its facts carry the step snapshot and per-sensor due times, so it rides the existing version 3 suspension, quit handoff, dedupe by watch id, and `/until-resume` unchanged.
 
 - Resume re-enters nothing: the restored snapshot keeps its state and `enteredAt`, entry actions do not repeat, and an `after` deadline that passed while Pi was closed fires on resume with the transition stamped at the deadline.
-- `wake` entry actions are terminal-kind arbiter requests with a `terminal:<id>:machine:` dedupe prefix. They inherit the compaction hold, settlement, and quit carry-over. Cancel drops queued ones. Like other terminal wakes, a wake queued but not yet dispatched at `/reload` is lost.
+- `wake` entry actions are terminal-kind arbiter requests with a `terminal:<id>:machine:` dedupe prefix. They inherit the compaction hold, settlement, and the carry-over across quit and `/reload`. Cancel drops queued ones, and stops a sent one from going out a second time.
 - A restored snapshot whose state is missing from the definition fails the watch with the parser's message.
 - Downgrade only: an older pi-until reading an entry that holds a machine watch treats it as malformed.
 - A crash or reboot still ends it. Trips that must outlive Pi run the same definition with this package's `until-machine` command under `host_watch`.

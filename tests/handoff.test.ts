@@ -172,7 +172,7 @@ describe("successor extension", () => {
     expect(second.messages).toEqual([]);
   });
 
-  it("does not replay terminal requests on same-process reload", async () => {
+  it("carries a queued wake across a same-process reload", async () => {
     const directory = await mailbox();
     const session = new FakeSession();
     const first = loadExtension(session, { handoff: { directory } });
@@ -197,7 +197,7 @@ describe("successor extension", () => {
     const second = loadExtension(session, { handoff: { directory } });
     live.push(second);
     await second.sessionStart("reload", session.context().ctx);
-    expect(second.messages).toEqual([]);
+    expect(second.messages).toHaveLength(1);
   });
 
   it("reports missing adoption readback and retains the claim payload", async () => {
