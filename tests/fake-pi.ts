@@ -175,6 +175,8 @@ export interface FakeExtension {
     string,
     (args: string, ctx: ExtensionContext) => Promise<void>
   >;
+  /** The registered tool, including the prompt text Pi sends to the model. */
+  readonly definition: RegisteredUntil;
   readonly emitted: EmittedEvent[];
   /** Deliver an event to the extension's `pi.events.on` listeners. */
   readonly emitToExtension: (channel: string, data: unknown) => void;
@@ -191,6 +193,15 @@ export interface FakeExtension {
   ) => Promise<void>;
   readonly telemetry: TelemetryEventInput[];
   readonly tool: UntilToolExecute;
+}
+
+export interface RegisteredUntil {
+  readonly description: string;
+  readonly execute: UntilToolExecute;
+  readonly executionMode?: string;
+  readonly parameters: unknown;
+  readonly promptGuidelines?: readonly string[];
+  readonly promptSnippet?: string;
 }
 
 /** Instantiate the extension against a fake Pi bound to `session`. */
@@ -212,6 +223,7 @@ export const loadExtension = (
   >();
   const handlers = new Map<string, SessionHandler>();
   let tool: UntilToolExecute | undefined;
+  let registered: RegisteredUntil | undefined;
   let lastContext = session.context().ctx;
 
   const appendEntry = vi.fn((customType: string, data: CustomEntry["data"]) => {
@@ -274,7 +286,8 @@ export const loadExtension = (
         commands.set(name, definition.handler);
       }
     ),
-    registerTool: vi.fn((definition: { execute: UntilToolExecute }) => {
+    registerTool: vi.fn((definition: RegisteredUntil) => {
+      registered = definition;
       tool = async (toolCallId, params, signal, onUpdate, context) => {
         lastContext = context;
         return definition.execute(
@@ -307,7 +320,7 @@ export const loadExtension = (
     },
   });
 
-  if (!tool) {
+  if (!tool || !registered) {
     throw new Error("until tool was not registered");
   }
 
@@ -348,6 +361,7 @@ export const loadExtension = (
       ),
     compactionStart: (ctx, reason = "manual") =>
       emit({ reason, type: "session_before_compact" }, ctx),
+    definition: registered,
     emitted,
     emitToExtension: (channel, data) => {
       for (const listener of listeners.get(channel) ?? []) listener(data);

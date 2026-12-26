@@ -1557,6 +1557,10 @@ export default function piUntil(
         details: receipt,
       };
     },
+    // Pi runs one message's calls in parallel by default, so a first check
+    // could see files an earlier call was about to clear. One sequential tool
+    // makes Pi run every call of that message in the order it was written.
+    executionMode: "sequential",
     label: "Until",
     name: "until",
     parameters: untilParameters,

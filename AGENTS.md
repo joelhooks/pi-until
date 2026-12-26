@@ -35,6 +35,8 @@ Node is `24.22.1` or newer. Maintainers and CI use npm `11.16.0` (the `packageMa
 - `src/telemetry.ts` owns local JSONL usage events, condition hashes, and `/until-stats` summaries.
 - `extensions/pi-until.ts` owns Pi integration, receipts, UI status, reload and restart suspend/resume, and lifecycle cleanup.
 - `tests/fake-pi.ts` is the typed Pi fake. Use it instead of `as unknown as ExtensionAPI` in new tests.
+- `tests/real-pi.ts` runs this extension in a real Pi `AgentSession` with a scripted model. Use it when the behavior under test is Pi's agent loop.
+- `until` is registered with `executionMode: "sequential"`, so Pi runs all calls of its message in written order. `tests/tool-order.test.ts` proves it; `tests/prompt-surface.test.ts` pins the text Pi sends to the model.
 - Tests must exercise transitions, retries, per-check timeout, cancellation, descendant termination, wake behavior, session-wide delivery serialization, the compaction hold, dispatch acknowledgement, recurring coalescing, explicit completion, failure, expiry, reload suspend/resume, and quit-then-relaunch resume.
 
 ## Invariants

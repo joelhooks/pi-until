@@ -85,7 +85,7 @@ Write conditions that fail closed. Exit 0 must prove the thing happened, not tha
 - A pipeline exits with its last command's status, so a pipeline ending in a command that always succeeds proves nothing: `grep done log | wc -l` exits 0 even when it counts zero. Gate on the test itself: `grep -q done log`.
 - A negation such as `! pgrep -f job` is true before the job starts. Pair it with positive evidence that the job ran, such as its output file.
 - Prove the evidence is fresh. A previous run's `results.txt` or a dead process's pid file makes `test -s results.txt` or `! kill -0 $(cat pid)` true before this run does anything. Clear old output first, or check for a marker unique to this run.
-- Do not arm a watch in the same tool batch that writes, moves, or resets anything its condition reads. Parallel calls can run the first check before that call lands.
+- Do not arm a watch in the same message that writes, moves, or resets anything its condition reads. When one message holds several tool calls, Pi normally runs them in parallel. `until` is a sequential tool, so Pi runs every call of its message one at a time, in the order written, and the first check sees what the earlier calls did. That does not help when `until` is written first, or when an earlier call returns before its work is done, such as a job started in the background. A separate message is always safe.
 - For result streams, persist consumed item IDs or a source cursor before re-arming. The new predicate must reject handled results. A new watch ID or a later timestamp does not make an old item unhandled. Use a stable item identity or source sequence; an update timestamp can change on an already-handled item.
 
 A `repeat` call accepts:
