@@ -42,9 +42,12 @@ import type {
 import { registerExitPersistence } from "../src/exit-hooks.ts";
 import {
   createFollowUpMachine,
+  isOwnWake,
+  membersOf,
   parseExternalFollowUpRequest,
-  type FollowUpRequest,
+  unreadMembersOf,
 } from "../src/follow-up.ts";
+import type { ActiveFollowUp, TerminalFollowUp } from "../src/follow-up.ts";
 import {
   claimHandoff,
   completeHandoff,
@@ -120,6 +123,13 @@ import {
   telemetryOptionsFromEnv,
 } from "../src/telemetry.ts";
 import type { TelemetrySink } from "../src/telemetry.ts";
+import {
+  MACHINE_EXPIRED_GUIDANCE,
+  MACHINE_FAILED_GUIDANCE,
+  RECURRING_FAILED_GUIDANCE,
+  renderWakes,
+} from "../src/wake-message.ts";
+import type { WakeMessage } from "../src/wake-message.ts";
 
 export { prepareUntilArguments, untilParameters } from "../src/command.ts";
 
@@ -157,7 +167,11 @@ type FollowUpMachine = ReturnType<typeof createFollowUpMachine>;
 type FollowUpActor = Actor<FollowUpMachine>;
 
 const followUpMarkerSchema = Type.Object(
-  { followUpId: Type.String({ minLength: 1 }) },
+  {
+    followUpId: Type.String({ minLength: 1 }),
+    /** Every wake in a combined message, the first one included. */
+    followUpIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  },
   { additionalProperties: true }
 );
 
@@ -484,10 +498,14 @@ function listText(receipts: readonly WatchReceipt[]): string {
     .join("\n");
 }
 
-function lostFollowUpText(request: FollowUpRequest, retrying: boolean): string {
-  const subject = `pi-until follow-up ${request.id} for ${request.watchId}`;
+/** Every watch the message is about, so a loss names each one. */
+const watchIdsOf = (active: ActiveFollowUp): string =>
+  [...new Set(membersOf(active).map((request) => request.watchId))].join(", ");
+
+function lostFollowUpText(active: ActiveFollowUp, retrying: boolean): string {
+  const subject = `pi-until follow-up ${active.id} for ${watchIdsOf(active)}`;
   if (retrying) return `${subject} never started; sending it again`;
-  if (request.kind === "recurring") {
+  if (active.kind === "recurring") {
     return `${subject} was lost twice; skipping this tick`;
   }
   return `${subject} was lost twice; giving up on it`;
@@ -778,7 +796,7 @@ export default function piUntil(
         enqueueTerminalFollowUp(
           receipt,
           "pi-until-recurring",
-          `The recurring watch failed. Inspect this receipt before deciding what to do.\n\n${receiptText(receipt)}`
+          `${RECURRING_FAILED_GUIDANCE}\n\n${receiptText(receipt)}`
         );
       }
       return;
@@ -790,13 +808,13 @@ export default function piUntil(
         enqueueTerminalFollowUp(
           receipt,
           MACHINE_WAKE_TYPE,
-          `The machine watch expired before reaching a final state. It is no longer running; do not re-arm it unless the user asks.\n\n${receiptText(receipt)}`
+          `${MACHINE_EXPIRED_GUIDANCE}\n\n${receiptText(receipt)}`
         );
       } else if (receipt.status === "failed") {
         enqueueTerminalFollowUp(
           receipt,
           MACHINE_WAKE_TYPE,
-          `The machine watch failed. Inspect this receipt before deciding what to do.\n\n${receiptText(receipt)}`
+          `${MACHINE_FAILED_GUIDANCE}\n\n${receiptText(receipt)}`
         );
       }
       return;
@@ -850,8 +868,11 @@ export default function piUntil(
       currentContext?.ui.notify(`${definition.label}: ${action.text}`, "info");
       return;
     }
+    const enteredAt = new Date(action.at).toISOString();
     const details = {
-      enteredAt: new Date(action.at).toISOString(),
+      enteredAt,
+      // Entering a final state is what finishes a machine watch.
+      ...(state?.final === true ? { finishedAt: enteredAt } : {}),
       id: watchId,
       kind: "machine",
       label: definition.label,
@@ -879,17 +900,25 @@ export default function piUntil(
     });
   };
 
-  const dispatchFollowUp = (request: FollowUpRequest) => {
+  const dispatchFollowUp = (request: ActiveFollowUp) => {
     if (shuttingDown) return;
     try {
       if (request.kind === "terminal") {
+        const [first, ...rest] = membersOf(request).filter(isOwnWake);
+        // Another extension's request goes out exactly as it came in.
+        const message: WakeMessage =
+          first === undefined
+            ? {
+                content: request.content,
+                customType: request.customType,
+                details: { followUpId: request.id, receipt: request.details },
+              }
+            : renderWakes(
+                [first, ...rest],
+                request.dispatchedAt ?? clock.now()
+              );
         pi.sendMessage(
-          {
-            content: request.content,
-            customType: request.customType,
-            details: { followUpId: request.id, receipt: request.details },
-            display: true,
-          },
+          { ...message, display: true },
           { deliverAs: "followUp", triggerTurn: true }
         );
         return;
@@ -967,7 +996,7 @@ export default function piUntil(
             return;
           }
           currentContext?.ui.notify(
-            `pi-until could not deliver follow-up for ${request.watchId}`,
+            `pi-until could not deliver follow-up for ${watchIdsOf(request)}`,
             "error"
           );
         },
@@ -1264,7 +1293,10 @@ export default function piUntil(
         entry.message.role === "custom" &&
         Value.Check(followUpMarkerSchema, entry.message.details)
       )
-        handled.add(entry.message.details.followUpId);
+        for (const id of entry.message.details.followUpIds ?? [
+          entry.message.details.followUpId,
+        ])
+          handled.add(id);
     }
     return (record.terminalFollowUps ?? []).filter(
       (request) => !handled.has(request.id)
@@ -1337,9 +1369,9 @@ export default function piUntil(
       intended: pending.length,
       ...transfer,
     });
-    for (const request of pendingTerminalRequests(record, ctx)) {
-      followUps.send({ request, type: "ENQUEUE" });
-    }
+    const [request, ...rest] = pendingTerminalRequests(record, ctx);
+    if (request !== undefined)
+      followUps.send({ request, rest, type: "ENQUEUE" });
     if (expired.length > 0) {
       ctx.ui.notify(
         `Skipped ${expired.length} expired watch${expired.length === 1 ? "" : "es"}`,
@@ -1510,7 +1542,7 @@ export default function piUntil(
         }
         if (command.action === "status" || command.action === "cancel") {
           const dedupeKey = `terminal:${historical.id}:${historical.status}`;
-          for (const request of followUps.getSnapshot().context.queue) {
+          for (const request of undeliveredWakes()) {
             if (request.dedupeKey === dedupeKey)
               pi.appendEntry("pi-until-wake-handled", {
                 followUpId: request.id,
@@ -1785,15 +1817,12 @@ export default function piUntil(
       return;
     }
     const active = followUps.getSnapshot().context.active;
-    if (
-      active?.kind === "terminal" &&
-      active.id === event.message.details.followUpId &&
-      active.dedupeKey.startsWith("terminal:")
-    )
-      pi.appendEntry("pi-until-wake-handled", {
-        followUpId: active.id,
-        disposition: "delivered",
-      });
+    if (active?.id === event.message.details.followUpId)
+      for (const wake of membersOf(active).filter(isOwnWake))
+        pi.appendEntry("pi-until-wake-handled", {
+          followUpId: wake.id,
+          disposition: "delivered",
+        });
     followUps.send({
       id: event.message.details.followUpId,
       type: "MESSAGE_STARTED",
@@ -2166,18 +2195,14 @@ export default function piUntil(
     }
   };
 
-  const terminalRequestsForQuit = () => {
+  /** Finished-watch wakes Pi has not started, oldest first. */
+  const undeliveredWakes = (): TerminalFollowUp[] => {
     const delivery = followUps.getSnapshot();
-    const requests = [...delivery.context.queue];
-    if (
-      delivery.context.active !== undefined &&
-      !delivery.matches("awaitingSettlement")
-    )
-      requests.unshift(delivery.context.active);
-    return requests.filter(
-      (request): request is Extract<FollowUpRequest, { kind: "terminal" }> =>
-        request.kind === "terminal" && request.dedupeKey.startsWith("terminal:")
-    );
+    const { active, queue } = delivery.context;
+    const unstarted = delivery.matches("awaitingSettlement")
+      ? []
+      : unreadMembersOf(active);
+    return [...unstarted, ...queue].filter(isOwnWake);
   };
 
   const restoreAtStart = async (
@@ -2298,7 +2323,7 @@ export default function piUntil(
     ctx: ExtensionContext,
     active: readonly PersistedWatch[],
     forwarding: ReturnType<typeof pendingHandoffAtQuit>,
-    pendingTerminal: ReturnType<typeof terminalRequestsForQuit>
+    pendingTerminal: ReturnType<typeof undeliveredWakes>
   ) => {
     let quitData: ReturnType<typeof suspensionData> | undefined;
     // `/reload` restores in the next extension instance. `quit` hands the
@@ -2368,7 +2393,7 @@ export default function piUntil(
         readonly reason: string;
         readonly active: readonly WatchRecord[];
         readonly suspendedActive: readonly PersistedWatch[];
-        readonly pendingTerminal: ReturnType<typeof terminalRequestsForQuit>;
+        readonly pendingTerminal: ReturnType<typeof undeliveredWakes>;
         readonly closingWait: SuccessorWait | undefined;
         forwarding: ReturnType<typeof pendingHandoffAtQuit>;
         quitData: ReturnType<typeof writeShutdownSnapshot>;
@@ -2448,7 +2473,7 @@ export default function piUntil(
       reason,
       active,
       suspendedActive,
-      pendingTerminal: terminalRequestsForQuit(),
+      pendingTerminal: undeliveredWakes(),
       closingWait,
       forwarding: {
         captured: undefined,

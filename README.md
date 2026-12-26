@@ -120,6 +120,12 @@ Cadence stays anchored to the original schedule. Watches started together would 
 
 One session-wide arbiter sends only one `pi-until` follow-up into Pi at a time. It waits for Pi to start that exact message and for the resulting agent turn to settle before it sends another. Missed ticks increase `missedTicks` instead of stacking agent turns. If acknowledgement takes more than five seconds, the arbiter pauses and warns instead of guessing that Pi discarded an accepted message. A late `message_start` resumes the lifecycle safely. A synchronous dispatch rejection fails the recurring watch.
 
+Finished watches that are waiting go out together. When the arbiter delivers one finished watch, it takes the other finished watches in the queue along, oldest first, so ten results cost one agent turn instead of ten. The message says shared advice once, and gives each watch its own section with its label, id, status and receipt. A message holds up to 32,000 characters; results that don't fit wait for the next one, whole. Recurring ticks and other extensions' requests always go alone, and results that arrive later can't push them back.
+
+Every wake says when the watch finished, and how long ago if that was more than a minute, worked out when the message is sent. If Pi never starts a message, the arbiter sends it once more with the same watches, minus any the agent has since read with `status` or `cancel`. After a second loss it names each watch in an error notice.
+
+A combined message has `details: { followUpId, followUpIds, receipts }`; a single one keeps `details: { followUpId, receipt }`.
+
 The arbiter never sends a follow-up while Pi compacts the session outside an agent run, such as a manual `/compact`. Pi starts an extension-triggered turn even while it compacts, and that turn races the summarizer on the uncompacted context. Checks keep running during compaction; a wake that comes due waits. When compaction ends or fails, the arbiter waits five more seconds so a prompt queued behind compaction starts first, then delivers. Compaction inside an agent run needs no hold because the run already owns the session.
 
 ## Machine watches
@@ -200,6 +206,7 @@ A machine watch survives `/reload` and a graceful quit followed by reopening the
 
 Reading a finished watch with `status` or `cancel` drops only that watch's queued terminal wake; `list` does not consume wakes, and already dispatched wakes still settle normally.
 
+- A message with several finished watches is several results. Look at each one.
 - Treat `contextRefs` as opaque pointers. Read a target only when the instruction requires it.
 - Call `complete` only when the recurring goal is achieved. A finished turn is not a finished recurrence.
 - Call `cancel` when the recurrence should stop without success.
@@ -244,7 +251,7 @@ pi.events.emit("pi-until:follow-up", {
 if (!accepted) pi.sendMessage(/* deliver it yourself */);
 ```
 
-`accept()` runs synchronously when pi-until queued the request. The caller must then not deliver it again. pi-until does not accept before `session_start`, during or after `session_shutdown`, or when the request is malformed; the caller keeps ownership in those cases. Pi receives the message with `details: { followUpId, receipt: details }` and `triggerTurn: true`, and the arbiter waits for that turn to settle before the next follow-up. An acknowledgement timeout pauses the queue exactly as it does for pi-until's own follow-ups.
+`accept()` runs synchronously when pi-until queued the request. The caller must then not deliver it again. pi-until does not accept before `session_start`, during or after `session_shutdown`, or when the request is malformed; the caller keeps ownership in those cases. Pi receives the message with `details: { followUpId, receipt: details }` and `triggerTurn: true`, and the arbiter waits for that turn to settle before the next follow-up. It never merges a request with another one. An acknowledgement timeout pauses the queue exactly as it does for pi-until's own follow-ups.
 
 ## Commands
 

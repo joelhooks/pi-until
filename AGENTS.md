@@ -27,6 +27,7 @@ Node is `24.22.1` or newer. Maintainers and CI use npm `11.16.0` (the `packageMa
 - `src/until-machine-cli.ts` and `bin/until-machine.mjs` own the `until-machine` command (`step`, `status`, `validate`). The launcher strips this package's own `.ts` files when installed under `node_modules`. Durability comes from the scheduler that calls it (host_watch), never from the runner.
 - `src/follow-up.ts` owns the XState 6 session delivery queue, message acknowledgement, settlement, deduplication, and stale-work rejection.
 - `src/packet.ts` owns recurring Markdown wake and expiry packets.
+- `src/wake-message.ts` owns the message for one or more finished watches: shared text once, the age at delivery, and the size limit. `src/follow-up.ts` decides which wakes ride together.
 - `src/check.ts` owns bounded shell execution and process-group termination.
 - `src/exit-hooks.ts` owns the process-wide signal/exit registry shared by duplicate package loads and SDK sessions. Signal hooks journal and stop checks; a host settles before publication, or the registry publishes before re-raising an unhandled signal. Signal-exit v3/v4 observers are not host handlers. Keep the shared registry key and shape backward compatible; do not create parallel versioned registries.
 - `src/completion.ts` owns agent-wake versus notify-only routing.
@@ -36,6 +37,7 @@ Node is `24.22.1` or newer. Maintainers and CI use npm `11.16.0` (the `packageMa
 - `extensions/pi-until.ts` owns Pi integration, receipts, UI status, reload and restart suspend/resume, and lifecycle cleanup.
 - `tests/fake-pi.ts` is the typed Pi fake. Use it instead of `as unknown as ExtensionAPI` in new tests.
 - `tests/real-pi.ts` runs this extension in a real Pi `AgentSession` with a scripted model. Use it when the behavior under test is Pi's agent loop.
+- `tests/live-combined.mjs <pi-launcher>` runs an installed Pi against a loopback model and checks call order and combined delivery.
 - `until` is registered with `executionMode: "sequential"`, so Pi runs all calls of its message in written order. `tests/tool-order.test.ts` proves it; `tests/prompt-surface.test.ts` pins the text Pi sends to the model.
 - Tests must exercise transitions, retries, per-check timeout, cancellation, descendant termination, wake behavior, session-wide delivery serialization, the compaction hold, dispatch acknowledgement, recurring coalescing, explicit completion, failure, expiry, reload suspend/resume, and quit-then-relaunch resume.
 
@@ -43,7 +45,7 @@ Node is `24.22.1` or newer. Maintainers and CI use npm `11.16.0` (the `packageMa
 
 - Exit code 0 is the only success condition.
 - Checks must not overlap for one watch.
-- Only one `pi-until` follow-up may be submitted to or running in Pi at a time. Correlate it through `details.followUpId`. Requests other extensions emit on `pi-until:follow-up` join the same queue as terminal follow-ups; `parseExternalFollowUpRequest` validates them, and `accept()` runs only after the request is queued. The extension listens only between `session_start` and `session_shutdown`.
+- Only one `pi-until` follow-up may be submitted to or running in Pi at a time. Correlate it through `details.followUpId`. One follow-up can carry several finished watches (`details.followUpIds`); ticks and other extensions' requests always go alone. The persisted follow-up schema is strict, so a new field there would make an older reader drop every saved wake. Requests other extensions emit on `pi-until:follow-up` join the same queue as terminal follow-ups; `parseExternalFollowUpRequest` validates them, and `accept()` runs only after the request is queued. The extension listens only between `session_start` and `session_shutdown`.
 - No follow-up is dispatched between `session_before_compact` and the matching `session_compact` or `session_compact_failed`. After compaction outside an agent run, the arbiter waits a grace window before it dispatches. `agent_settled` also ends the hold, so a missed end event cannot strand the queue. `ctx.isIdle()` is false while Pi compacts, so it must not mark the session busy during a hold.
 - Starting a watch returns immediately.
 - Cancellation aborts the active check and its descendants on macOS and Linux.

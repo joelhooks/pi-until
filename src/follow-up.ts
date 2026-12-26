@@ -1,5 +1,7 @@
 import { setup, types } from "xstate";
 
+import { wakesThatFit } from "./wake-message.ts";
+
 interface FollowUpRequestBase {
   readonly dedupeKey: string;
   readonly id: string;
@@ -8,24 +10,65 @@ interface FollowUpRequestBase {
   readonly watchId: string;
 }
 
-export type FollowUpRequest =
-  | (FollowUpRequestBase & {
+export type RecurringFollowUp = FollowUpRequestBase & {
+  readonly dispatchedAt?: number;
+  readonly kind: "recurring";
+};
+
+export type TerminalFollowUp = FollowUpRequestBase & {
+  readonly content: string;
+  readonly customType: string;
+  readonly details: unknown;
+  readonly kind: "terminal";
+};
+
+export type FollowUpRequest = RecurringFollowUp | TerminalFollowUp;
+
+/**
+ * What one Pi message carries: a request, plus the other finished-watch wakes
+ * that go in the same message. Pi knows the message by the first request's id.
+ */
+export type ActiveFollowUp =
+  | RecurringFollowUp
+  | (TerminalFollowUp & {
       readonly dispatchedAt?: number;
-      readonly kind: "recurring";
-    })
-  | (FollowUpRequestBase & {
-      readonly content: string;
-      readonly customType: string;
-      readonly details: unknown;
-      readonly kind: "terminal";
+      /** Dedupe keys the agent read with status or cancel after dispatch. */
+      readonly read?: readonly string[];
+      readonly riders?: readonly TerminalFollowUp[];
     });
+
+/** A wake pi-until wrote itself, not one another extension handed over. */
+export const isOwnWake = (
+  request: FollowUpRequest
+): request is TerminalFollowUp =>
+  request.kind === "terminal" && request.dedupeKey.startsWith("terminal:");
+
+/** Every request in the active message, in order, as it was queued. */
+export const membersOf = (
+  active: ActiveFollowUp | undefined
+): readonly FollowUpRequest[] => {
+  if (active === undefined) return [];
+  if (active.kind === "recurring") return [active];
+  const { dispatchedAt: _at, read: _read, riders = [], ...first } = active;
+  return [first, ...riders];
+};
+
+/** Members still worth sending if Pi never starts the active message. */
+export const unreadMembersOf = (
+  active: ActiveFollowUp | undefined
+): readonly FollowUpRequest[] => {
+  const read = active?.kind === "terminal" ? (active.read ?? []) : [];
+  return membersOf(active).filter(
+    (request) => !read.includes(request.dedupeKey)
+  );
+};
 
 export interface FollowUpMachineInput {
   readonly sessionBusy: boolean;
 }
 
 export interface FollowUpContext {
-  readonly active?: FollowUpRequest;
+  readonly active?: ActiveFollowUp;
   /** Pi is compacting the session. Only the idle states hold on it. */
   readonly compacting: boolean;
   readonly queue: readonly FollowUpRequest[];
@@ -33,7 +76,12 @@ export interface FollowUpContext {
 }
 
 export type FollowUpEvent =
-  | { readonly request: FollowUpRequest; readonly type: "ENQUEUE" }
+  | {
+      readonly request: FollowUpRequest;
+      /** Requests that came with it, queued in one step so they can go together. */
+      readonly rest?: readonly FollowUpRequest[];
+      readonly type: "ENQUEUE";
+    }
   | { readonly dedupeKey: string; readonly type: "DROP" }
   | { readonly id: string; readonly type: "DISPATCH_FAILED" }
   | { readonly id: string; readonly type: "MESSAGE_STARTED" }
@@ -44,18 +92,18 @@ export type FollowUpEvent =
 
 export interface FollowUpPorts {
   readonly compactionGraceMs?: number;
-  readonly dispatch: (request: FollowUpRequest) => void;
+  readonly dispatch: (active: ActiveFollowUp) => void;
   readonly dispatchAckMs?: number;
-  readonly failed?: (request: FollowUpRequest) => void;
+  readonly failed?: (active: ActiveFollowUp) => void;
   readonly isLive?: (request: FollowUpRequest) => boolean;
   /** A dispatched follow-up never started; `retrying` says whether it goes again. */
-  readonly lost?: (request: FollowUpRequest, retrying: boolean) => void;
+  readonly lost?: (active: ActiveFollowUp, retrying: boolean) => void;
   readonly now?: () => number;
-  readonly settled: (request: FollowUpRequest) => void;
+  readonly settled: (active: ActiveFollowUp) => void;
   /** A recurring tick lost twice: skip it and keep the cadence. */
   readonly skipped?: (request: FollowUpRequest) => void;
-  readonly started: (request: FollowUpRequest) => void;
-  readonly unacknowledged?: (request: FollowUpRequest) => void;
+  readonly started: (active: ActiveFollowUp) => void;
+  readonly unacknowledged?: (active: ActiveFollowUp) => void;
   readonly uncertainMaxMs?: number;
 }
 
@@ -80,8 +128,9 @@ const contains = (
   context: FollowUpContext,
   request: FollowUpRequest
 ): boolean =>
-  context.active?.dedupeKey === request.dedupeKey ||
-  context.queue.some((item) => item.dedupeKey === request.dedupeKey);
+  [...membersOf(context.active), ...context.queue].some(
+    (item) => item.dedupeKey === request.dedupeKey
+  );
 
 interface FollowUpArgs {
   readonly context: FollowUpContext;
@@ -91,9 +140,13 @@ type FollowUpEnqueue = (effect: () => void) => void;
 
 const withQueued = (
   context: FollowUpContext,
-  request: FollowUpRequest
-): readonly FollowUpRequest[] =>
-  contains(context, request) ? context.queue : [...context.queue, request];
+  requests: readonly FollowUpRequest[]
+): readonly FollowUpRequest[] => {
+  const queue = [...context.queue];
+  for (const request of requests)
+    if (!contains({ ...context, queue }, request)) queue.push(request);
+  return queue;
+};
 
 /** XState 6 reads an undefined result as no change; on a transition it also means not handled. */
 const REFUSE = undefined;
@@ -101,22 +154,77 @@ const REFUSE = undefined;
 const matchesActive = (context: FollowUpContext, id: string): boolean =>
   context.active?.id === id;
 
+/** One Pi message for these requests; only finished-watch wakes ride along. */
+const bundle = (
+  requests: readonly FollowUpRequest[]
+): ActiveFollowUp | undefined => {
+  const [first, ...rest] = requests;
+  return first?.kind === "terminal" && rest.length > 0
+    ? { ...first, riders: rest.filter(isOwnWake) }
+    : first;
+};
+
+/**
+ * The head of the queue decides what goes next. A finished-watch wake takes
+ * the other queued ones along, oldest first, as far as one message holds.
+ * Ticks and other extensions' requests go alone. A wake that rides past one
+ * of them costs it no turn, because the message was already going first.
+ * A retry takes only what was lost with it, so repeated losses can't keep
+ * later requests waiting.
+ */
+const nextDelivery = (
+  queue: readonly FollowUpRequest[],
+  now: number | undefined
+): Pick<FollowUpContext, "active" | "queue"> => {
+  const [head, ...rest] = queue;
+  if (head === undefined || !isOwnWake(head)) {
+    return { active: head, queue: rest };
+  }
+  const wakes = queue
+    .filter(isOwnWake)
+    .filter((wake) => (wake.retried === true) === (head.retried === true));
+  const taken = new Set<FollowUpRequest>(
+    wakes.slice(0, wakesThatFit(wakes, now ?? Date.now()))
+  );
+  const active = bundle([...taken]);
+  return {
+    active:
+      active === undefined || now === undefined
+        ? active
+        : { ...active, dispatchedAt: now },
+    queue: queue.filter((request) => !taken.has(request)),
+  };
+};
+
 // One retry at the head of the queue, then give up loudly. The retry
 // keeps its request id. A late MESSAGE_STARTED for the lost copy can't
 // match it, because Pi starts a queued follow-up before the run holding
 // it settles, and only a settle (or the idle cap) declares it lost.
 const requeueLost = (
   context: FollowUpContext
-): Pick<FollowUpContext, "active" | "queue"> => {
-  const { active } = context;
-  if (active === undefined || active.retried === true) {
-    return { active: undefined, queue: context.queue };
-  }
-  return {
-    active: undefined,
-    queue: [{ ...active, retried: true }, ...context.queue],
-  };
-};
+): Pick<FollowUpContext, "active" | "queue"> => ({
+  active: undefined,
+  queue:
+    context.active?.retried === true
+      ? context.queue
+      : [
+          ...unreadMembersOf(context.active).map((request) => ({
+            ...request,
+            retried: true,
+          })),
+          ...context.queue,
+        ],
+});
+
+/** A result the agent already read is not sent again if its message is lost. */
+const markRead = (
+  active: ActiveFollowUp | undefined,
+  dedupeKey: string
+): ActiveFollowUp | undefined =>
+  active?.kind === "terminal" &&
+  membersOf(active).some((request) => request.dedupeKey === dedupeKey)
+    ? { ...active, read: [...(active.read ?? []), dedupeKey] }
+    : active;
 
 const markSessionBusy = () => ({ context: { sessionBusy: true } });
 
@@ -132,15 +240,16 @@ const settleIdle = () => ({
  * changes what a port receives.
  */
 export const createFollowUpMachine = (ports: FollowUpPorts) => {
-  const reportLost = (active: FollowUpRequest | undefined) => {
-    if (active === undefined) return;
-    const retrying = active.retried !== true;
-    ports.lost?.(active, retrying);
+  const reportLost = (active: ActiveFollowUp | undefined) => {
+    const lost = bundle(unreadMembersOf(active));
+    if (lost === undefined) return;
+    const retrying = lost.retried !== true;
+    ports.lost?.(lost, retrying);
     if (retrying) return;
     // A one-shot result has nowhere else to go, so its loss is a failure.
     // A recurring tick is skipped: failing it would end the whole watch.
-    if (active.kind === "recurring") ports.skipped?.(active);
-    else ports.failed?.(active);
+    if (lost.kind === "recurring") ports.skipped?.(lost);
+    else ports.failed?.(lost);
   };
   const lostToRouting = (
     { context }: FollowUpArgs,
@@ -161,9 +270,14 @@ export const createFollowUpMachine = (ports: FollowUpPorts) => {
     context,
     event,
   }: FollowUpArgs & {
-    readonly event: { readonly request: FollowUpRequest };
+    readonly event: {
+      readonly request: FollowUpRequest;
+      readonly rest?: readonly FollowUpRequest[];
+    };
   }) => ({
-    context: { queue: withQueued(context, event.request) },
+    context: {
+      queue: withQueued(context, [event.request, ...(event.rest ?? [])]),
+    },
   });
   const failActive = (
     {
@@ -207,7 +321,10 @@ export const createFollowUpMachine = (ports: FollowUpPorts) => {
         COMPACTION_STARTED: types<object>(),
         DISPATCH_FAILED: types<{ readonly id: string }>(),
         DROP: types<{ readonly dedupeKey: string }>(),
-        ENQUEUE: types<{ readonly request: FollowUpRequest }>(),
+        ENQUEUE: types<{
+          readonly request: FollowUpRequest;
+          readonly rest?: readonly FollowUpRequest[];
+        }>(),
         MESSAGE_STARTED: types<{ readonly id: string }>(),
         SESSION_BUSY: types<object>(),
         SESSION_SETTLED: types<object>(),
@@ -229,6 +346,7 @@ export const createFollowUpMachine = (ports: FollowUpPorts) => {
       COMPACTION_STARTED: () => ({ context: { compacting: true } }),
       DROP: ({ context, event }) => ({
         context: {
+          active: markRead(context.active, event.dedupeKey),
           queue: context.queue.filter(
             (request) => request.dedupeKey !== event.dedupeKey
           ),
@@ -349,7 +467,7 @@ export const createFollowUpMachine = (ports: FollowUpPorts) => {
           if (context.compacting) return { target: "compacting" };
           if (head !== undefined) {
             return {
-              context: { active: head, queue: rest },
+              context: nextDelivery(context.queue, ports.now?.()),
               target: "awaitingStart",
             };
           }
