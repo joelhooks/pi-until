@@ -2,13 +2,23 @@ import {
   fauxAssistantMessage,
   fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
+import type {
+  ExtensionAPI,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { receiptOf } from "./fake-pi.ts";
 import type { SentMessage } from "./fake-pi.ts";
 import { startRealPi } from "./real-pi.ts";
-import { closeWakeSessions, lose, setUp } from "./wake-session.ts";
+import {
+  closeWakeSessions,
+  lose,
+  setUp,
+  startLanding,
+  titlesIn,
+} from "./wake-session.ts";
 
 afterEach(closeWakeSessions);
 
@@ -194,9 +204,77 @@ it("resends a message once when two reloads pass and Pi never starts it", async 
   expect(labelsIn(last.extension.messages)).toEqual([["first", "second"]]);
 });
 
+const machineSession = async () => {
+  const old = await setUp({ acknowledgeMessages: false });
+  const trip = await startLanding(old);
+  return { old, trip };
+};
+
+describe("a machine watch's state wakes at /reload", () => {
+  it("are delivered by the new instance, and the watch goes on", async () => {
+    const { old, trip } = await machineSession();
+    const next = await reload(old);
+    expect(next.extension.messages).toHaveLength(1);
+    expect(next.text(0)).toContain("Joel landed. Check the gate.");
+    expect(next.text(0)).toContain("State entered: ");
+    await next.settle();
+    next.clock.increment(60_000);
+    expect(next.extension.messages).toHaveLength(2);
+    expect(next.text(1)).toContain("Joel arrived. Close out the trip.");
+    expect(receiptOf(await next.call({ action: "status", id: trip }))).toEqual(
+      expect.objectContaining({ state: "arrived", status: "completed" })
+    );
+  });
+
+  it("wait for the old copy, then go again in order", async () => {
+    const { old, trip } = await machineSession();
+    old.clock.increment(60_000);
+    await old.settle();
+    expect(old.extension.messages).toHaveLength(1);
+    const next = await reload(old);
+    next.clock.increment(WAIT - 1);
+    expect(next.extension.messages).toEqual([]);
+    next.clock.increment(1);
+    expect(titlesIn(next.text(0))).toEqual([
+      `1. trip (${trip}): landed`,
+      `2. trip (${trip}): arrived`,
+    ]);
+  });
+
+  it.each(["queued", "sent"])(
+    "are dropped when the agent cancels the watch while one is %s",
+    async (state) => {
+      const { old, trip } = await machineSession();
+      if (state === "sent") await old.settle();
+      expect(old.extension.messages).toHaveLength(state === "sent" ? 1 : 0);
+      await old.extension.shutdown("reload", old.ctx);
+      const next = await setUp({}, old.session, { reason: "reload" });
+      await next.call({ action: "cancel", id: trip });
+      await next.settle();
+      next.clock.increment(WAIT);
+      expect(next.extension.messages).toEqual([]);
+    }
+  );
+});
+
 const startWatch = (label: string) =>
   fauxToolCall("until", { action: "start", condition: "true", label });
 
+/** A tool call that lasts until `run` ends. */
+const registerLongRun = (api: ExtensionAPI, run: () => Promise<void>) =>
+  api.registerTool({
+    description: "A long run",
+    execute: async () => {
+      await run();
+      return { content: [{ text: "done", type: "text" }], details: {} };
+    },
+    label: "Long run",
+    name: "long_run",
+    parameters: Type.Object({}),
+  });
+
+// The next two reload during a run, which the pinned Pi's session allows and
+// Pi 1.11 refuses. The last one reloads between runs, which both allow.
 it("carries queued wakes through a real Pi reload, into one message", async () => {
   let finishRun: (() => void) | undefined;
   const running = new Promise<void>((resolve) => {
@@ -204,16 +282,7 @@ it("carries queued wakes through a real Pi reload, into one message", async () =
   });
   const pi = await startRealPi({
     extend: (api) => {
-      api.registerTool({
-        description: "A long run",
-        execute: async () => {
-          await running;
-          return { content: [{ text: "done", type: "text" }], details: {} };
-        },
-        label: "Long run",
-        name: "long_run",
-        parameters: Type.Object({}),
-      });
+      registerLongRun(api, async () => running);
     },
     responses: () => [
       fauxAssistantMessage(
@@ -227,6 +296,8 @@ it("carries queued wakes through a real Pi reload, into one message", async () =
       fauxAssistantMessage("The long run finished."),
       fauxAssistantMessage("Looked at both."),
     ],
+    // Two real shells can finish in either order.
+    until: { runCheck: async () => ({ code: 0, killed: false }) },
   });
   try {
     const entries = (customType: string) =>
@@ -247,6 +318,174 @@ it("carries queued wakes through a real Pi reload, into one message", async () =
     await vi.waitFor(() => expect(entries("pi-until")).toHaveLength(1));
     await pi.session.waitForIdle();
     expect(entries("pi-until")).toMatchObject([
+      { details: { receipts: [{ label: "first" }, { label: "second" }] } },
+    ]);
+    expect(pi.errors).toEqual([]);
+  } finally {
+    await pi.dispose();
+  }
+});
+
+const gate = () => {
+  let open: (() => void) | undefined;
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { open: () => open?.(), opened };
+};
+
+const finished = (branch: readonly SessionEntry[]) =>
+  branch.filter(
+    (entry) =>
+      entry.type === "custom" && entry.customType === "pi-until-finished"
+  );
+
+it("lets a real Pi start the message it was sent before the reload, once", async () => {
+  const checks = gate();
+  const longRun = gate();
+  const running = gate();
+  let runs = 0;
+  const pi = await startRealPi({
+    // Pi marks a run active before it tells extensions. Watches that finish in
+    // that gap send into the run: pi-until still thinks the session is idle.
+    before: (api) => {
+      api.on("agent_start", async (_event, ctx) => {
+        runs += 1;
+        if (runs !== 2) return;
+        checks.open();
+        await vi.waitFor(() =>
+          expect(finished(ctx.sessionManager.getBranch())).toHaveLength(2)
+        );
+      });
+    },
+    extend: (api) => {
+      registerLongRun(api, async () => {
+        running.open();
+        await longRun.opened;
+      });
+    },
+    responses: () => [
+      fauxAssistantMessage([startWatch("sent"), startWatch("queued")], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Armed."),
+      fauxAssistantMessage([fauxToolCall("long_run", {})], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("The long run finished."),
+      fauxAssistantMessage("Looked at the first."),
+      fauxAssistantMessage("Looked at the second."),
+      fauxAssistantMessage("An extra turn nobody needed."),
+    ],
+    until: {
+      runCheck: async () => {
+        await checks.opened;
+        return { code: 0, killed: false };
+      },
+    },
+  });
+  try {
+    const branch = () => pi.session.sessionManager.getBranch();
+    const messages = () =>
+      branch().flatMap((entry) =>
+        entry.type === "custom_message" ? [entry.details] : []
+      );
+    await pi.session.prompt("Arm two watches.");
+    const run = pi.session.prompt("Start the long run.");
+    await running.opened;
+    // Pi holds the first wake in its own queue; it has not started it.
+    expect(pi.session.agent.hasQueuedMessages()).toBe(true);
+    await pi.session.reload();
+    const sent = branch().flatMap((entry) =>
+      entry.type === "custom" && entry.customType === "pi-until-wakes-sent"
+        ? [entry.data]
+        : []
+    );
+    expect(sent).toEqual([
+      { followUpIds: [expect.any(String)], from: expect.any(String) },
+    ]);
+    expect(pi.session.agent.hasQueuedMessages()).toBe(true);
+    expect(messages()).toEqual([]);
+
+    longRun.open();
+    await run;
+    await vi.waitFor(() => expect(messages()).toHaveLength(2));
+    await pi.session.waitForIdle();
+    expect(messages()).toMatchObject([
+      { receipt: { label: "sent" } },
+      { receipt: { label: "queued" } },
+    ]);
+    // The copy Pi started is the one the old instance sent, not a second send.
+    expect(sent).toMatchObject([
+      {
+        followUpIds: messages()
+          .slice(0, 1)
+          .map((details) =>
+            details !== null &&
+            typeof details === "object" &&
+            "followUpId" in details
+              ? details.followUpId
+              : undefined
+          ),
+      },
+    ]);
+    expect(pi.errors).toEqual([]);
+  } finally {
+    checks.open();
+    longRun.open();
+    await pi.dispose();
+  }
+});
+
+it("delivers once when a real Pi reloads between sending a wake and starting it", async () => {
+  let reloads = 0;
+  const host: { reload?: () => Promise<void> } = {};
+  const pi = await startRealPi({
+    // Runs after pi-until's own handler. Pi starts what that one sent only
+    // when every agent_settled handler is done.
+    extend: (api) => {
+      api.on("agent_settled", async () => {
+        if (reloads > 0) return;
+        reloads += 1;
+        await host.reload?.();
+      });
+      registerLongRun(api, async () => {
+        await vi.waitFor(() => expect(finished(branch())).toHaveLength(2));
+      });
+    },
+    responses: () => [
+      fauxAssistantMessage(
+        [
+          startWatch("first"),
+          startWatch("second"),
+          fauxToolCall("long_run", {}),
+        ],
+        { stopReason: "toolUse" }
+      ),
+      fauxAssistantMessage("The long run finished."),
+      fauxAssistantMessage("Looked at both."),
+      fauxAssistantMessage("An extra turn nobody needed."),
+    ],
+    until: { runCheck: async () => ({ code: 0, killed: false }) },
+  });
+  const branch = () => pi.session.sessionManager.getBranch();
+  host.reload = async () => pi.session.reload();
+  try {
+    await pi.session.prompt("Start.");
+    await pi.session.waitForIdle();
+    expect(reloads).toBe(1);
+    const entries = branch();
+    expect(
+      entries.filter(
+        (entry) =>
+          entry.type === "custom" && entry.customType === "pi-until-wakes-sent"
+      )
+    ).toMatchObject([
+      { data: { followUpIds: [expect.any(String), expect.any(String)] } },
+    ]);
+    expect(
+      entries.filter((entry) => entry.type === "custom_message")
+    ).toMatchObject([
       { details: { receipts: [{ label: "first" }, { label: "second" }] } },
     ]);
     expect(pi.errors).toEqual([]);

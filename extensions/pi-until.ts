@@ -872,10 +872,13 @@ export default function piUntil(
     }
   };
 
-  /** Cancellation drops a machine's queued wakes; dispatched wakes still settle. */
+  /**
+   * Cancellation drops a machine's queued wakes. One already sent to Pi still
+   * settles, but does not go out a second time if Pi never starts it.
+   */
   const dropMachineWakes = (id: string) => {
     const prefix = machineWakePrefix(id);
-    for (const request of followUps.getSnapshot().context.queue) {
+    for (const request of undeliveredWakes()) {
       if (request.dedupeKey.startsWith(prefix)) {
         followUps.send({ dedupeKey: request.dedupeKey, type: "DROP" });
       }

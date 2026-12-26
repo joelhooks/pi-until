@@ -15,6 +15,8 @@ export const closeWakeSessions = async () => {
 
 interface SessionStartOptions {
   readonly idle?: boolean;
+  /** Runs while Pi's session_start is still being handled. */
+  readonly interrupt?: (extension: FakeExtension) => Promise<void>;
   readonly reason?: StartReason;
 }
 
@@ -25,7 +27,7 @@ interface SessionStartOptions {
 export const setUp = async (
   options: Parameters<typeof loadExtension>[1] = {},
   session = new FakeSession(),
-  { idle = false, reason = "startup" }: SessionStartOptions = {}
+  { idle = false, interrupt, reason = "startup" }: SessionStartOptions = {}
 ) => {
   const clock = new SimulatedClock();
   clock.set(START);
@@ -39,7 +41,9 @@ export const setUp = async (
   });
   live.push(extension);
   const { ctx, notify } = session.context({ idle });
-  await extension.sessionStart(reason, ctx);
+  const starting = extension.sessionStart(reason, ctx);
+  await interrupt?.(extension);
+  await starting;
   const call = async (params: UntilToolParams) =>
     extension.tool(
       "call",
@@ -73,6 +77,43 @@ export const setUp = async (
     extension.messages[index]?.message.content ?? "";
   return { call, clock, ctx, extension, finish, notify, session, settle, text };
 };
+
+/** A trip that wakes the agent as it starts and again a minute later. */
+export const landing = {
+  id: "landing",
+  initial: "landed",
+  sensors: {},
+  states: {
+    arrived: {
+      entry: [{ wake: "Joel arrived. Close out the trip." }],
+      final: true,
+      progress: "Arrived",
+    },
+    landed: {
+      after: { seconds: 60, target: "arrived" },
+      entry: [{ wake: "Joel landed. Check the gate." }],
+      progress: "Landed",
+    },
+  },
+};
+
+export const startLanding = async (
+  pi: Awaited<ReturnType<typeof setUp>>
+): Promise<string> =>
+  receiptOf(
+    await pi.call({
+      action: "machine",
+      definition: structuredClone(landing),
+      label: "trip",
+      timeoutSeconds: 3_600,
+    })
+  ).id;
+
+/** The numbered section titles of a combined message. */
+export const titlesIn = (text: string) =>
+  [...text.matchAll(/^## (?<title>\d+\. .*)$/gmu)].map(
+    (match) => match.groups?.title
+  );
 
 /** Pi takes the message, runs something else, and settles without it. */
 export const lose = async (pi: Awaited<ReturnType<typeof setUp>>) => {

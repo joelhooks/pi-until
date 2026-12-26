@@ -17,8 +17,15 @@ import {
   wakesThatFit,
 } from "../src/wake-message.ts";
 import { FakeSession } from "./fake-pi.ts";
-import type { FakeExtension } from "./fake-pi.ts";
-import { closeWakeSessions, lose, setUp, START } from "./wake-session.ts";
+import type { FakeExtension, UntilToolParams } from "./fake-pi.ts";
+import {
+  closeWakeSessions,
+  lose,
+  setUp,
+  START,
+  startLanding,
+  titlesIn,
+} from "./wake-session.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -42,6 +49,19 @@ const followUpIds = (extension: FakeExtension, index = 0) =>
     followUpIds?: string[];
     receipts?: { id: string }[];
   };
+
+const finishedIn = (extension: FakeExtension) =>
+  extension.entries.filter(
+    ({ customType }) => customType === "pi-until-finished"
+  );
+
+/** A machine that stays in its first state until `condition` passes. */
+const waiting = (condition: string) => ({
+  id: "waiting",
+  initial: "waiting",
+  sensors: { done: { condition, intervalSeconds: 30 } },
+  states: { done: { final: true }, waiting: { on: { done: "done" } } },
+});
 
 const external = (id: string) => ({
   accept: () => {},
@@ -238,6 +258,149 @@ describe("finished watches that waited together", () => {
     expect(followUpIds(extension).followUpIds).toHaveLength(2);
   });
 });
+
+describe("a machine watch's state wakes", () => {
+  it("say when the state was entered, not that the watch finished", async () => {
+    const pi = await setUp();
+    const id = await startLanding(pi);
+    pi.clock.increment(MINUTE - 1);
+    await pi.settle();
+    expect(pi.extension.messages).toHaveLength(1);
+    expect(pi.text(0)).toContain("Joel landed. Check the gate.");
+    expect(pi.text(0)).toMatch(
+      /\n\nState entered: 2026-12-26T10:00:00\.000Z$/u
+    );
+    expect(pi.text(0)).not.toContain("Finished:");
+    expect(pi.extension.messages[0]?.message).toMatchObject({
+      customType: "pi-until-machine",
+      details: { receipt: { id, state: "landed" } },
+    });
+  });
+
+  it("ride with a finished watch, each with its own instruction", async () => {
+    const pi = await setUp();
+    const trip = await startLanding(pi);
+    const build = await pi.finish("build");
+    pi.clock.increment(MINUTE - 1);
+    await pi.settle();
+    expect(pi.extension.messages).toHaveLength(1);
+    expect(titlesIn(pi.text(0))).toEqual([
+      `1. trip (${trip}): landed`,
+      `2. build (${build}): succeeded`,
+    ]);
+    const [, landed, finished] = pi.text(0).split("\n---\n");
+    expect(landed).toContain("# Machine watch\n\nJoel landed. Check the gate.");
+    expect(landed).toContain("State entered: 2026-12-26T10:00:00.000Z");
+    expect(landed).toContain("The watch keeps running.");
+    expect(landed).not.toContain(SHARED);
+    expect(finished).toContain(SHARED);
+    expect(finished).toContain("Finished: 2026-12-26T10:00:00.000Z");
+  });
+
+  it("keep their order when one watch has two", async () => {
+    const pi = await setUp();
+    const trip = await startLanding(pi);
+    pi.clock.increment(MINUTE);
+    pi.clock.increment(2 * MINUTE);
+    await pi.settle();
+    await pi.settle();
+    expect(pi.extension.messages).toHaveLength(1);
+    expect(titlesIn(pi.text(0))).toEqual([
+      `1. trip (${trip}): landed`,
+      `2. trip (${trip}): arrived`,
+    ]);
+    const [, landed, arrived] = pi.text(0).split("\n---\n");
+    expect(landed).toContain("Joel landed. Check the gate.");
+    expect(landed).toContain(
+      "State entered: 2026-12-26T10:00:00.000Z (3 minutes ago)"
+    );
+    expect(arrived).toContain("Joel arrived. Close out the trip.");
+    expect(arrived).toContain(
+      "Finished: 2026-12-26T10:01:00.000Z (2 minutes ago)"
+    );
+  });
+});
+
+/** Every ending with advice of its own, spelled out as the agent reads it. */
+const endings: readonly {
+  readonly advice: string;
+  readonly name: string;
+  readonly start: Partial<UntilToolParams> & Pick<UntilToolParams, "action">;
+}[] = [
+  {
+    advice: "The watch timed out.",
+    name: "timed out",
+    start: { action: "start", condition: "false" },
+  },
+  {
+    advice: "The watch failed.",
+    name: "failed",
+    start: { action: "start", condition: "broken" },
+  },
+  {
+    advice: "This recurrence is no longer active.",
+    name: "expired recurring",
+    start: {
+      action: "repeat",
+      condition: "false",
+      instruction: "Check the release.",
+      quickRef: "Release 42",
+    },
+  },
+  {
+    advice: "The recurring watch failed.",
+    name: "failed recurring",
+    start: {
+      action: "repeat",
+      condition: "broken",
+      immediate: true,
+      instruction: "Check the release.",
+      quickRef: "Release 42",
+    },
+  },
+  {
+    advice: "The machine watch expired before reaching a final state.",
+    name: "expired machine",
+    start: { action: "machine", definition: waiting("false") },
+  },
+  {
+    advice: "The machine watch failed.",
+    name: "failed machine",
+    start: { action: "machine", definition: waiting("broken") },
+  },
+];
+
+it.each(endings)(
+  "says the advice for two $name watches once",
+  async ({ advice, start }) => {
+    const pi = await setUp({
+      runCheck: async ({ command }) => {
+        if (command === "broken") throw new Error("shell failed to start");
+        return { code: 1, killed: false };
+      },
+    });
+    for (const label of ["one", "two"])
+      // oxlint-disable-next-line no-await-in-loop -- The order is under test.
+      await pi.call({ ...start, label, timeoutSeconds: 60 });
+    // Let a broken check fail before the clock reaches the expiry.
+    await vi.waitFor(() => {
+      if (JSON.stringify(start).includes("broken"))
+        expect(finishedIn(pi.extension)).toHaveLength(2);
+    });
+    pi.clock.increment(MINUTE);
+    expect(finishedIn(pi.extension)).toHaveLength(2);
+
+    await pi.settle();
+    await pi.settle();
+    expect(pi.extension.messages).toHaveLength(1);
+    expect(titlesIn(pi.text(0))).toEqual([
+      expect.stringMatching(/^1\. one /u),
+      expect.stringMatching(/^2\. two /u),
+    ]);
+    expect(pi.text(0)).toContain(`For 1 and 2: ${advice}`);
+    expect(occurrences(pi.text(0), advice)).toBe(1);
+  }
+);
 
 describe("a combined message Pi never starts", () => {
   it("goes again once with all its watches, then reports each one", async () => {

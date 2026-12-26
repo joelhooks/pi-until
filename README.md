@@ -122,7 +122,7 @@ One session-wide arbiter sends only one `pi-until` follow-up into Pi at a time. 
 
 Finished watches that are waiting go out together. When the arbiter delivers one finished watch, it takes the other finished watches in the queue along, oldest first, so ten results cost one agent turn instead of ten. The message says shared advice once, and gives each watch its own section with its label, id, status and receipt. A message holds up to 32,000 characters; results that don't fit wait for the next one, whole. Recurring ticks and other extensions' requests always go alone, and results that arrive later can't push them back.
 
-Every wake says when the watch finished, and how long ago if that was more than a minute, worked out when the message is sent. If Pi never starts a message, the arbiter sends it once more with the same watches, minus any the agent has since read with `status` or `cancel`. After a second loss it names each watch in an error notice.
+Every wake says when the watch finished, and how long ago if that was more than a minute, worked out when the message is sent. If Pi never starts a message, the arbiter sends it once more with the same watches, minus any the agent has since read with `status` or `cancel`. After a second loss it names each watch in an error notice. In an idle session the arbiter waits up to 120 seconds for a message to start before it sends it again; running a command in that time does not cut the wait short.
 
 A combined message has `details: { followUpId, followUpIds, receipts }`; a single one keeps `details: { followUpId, receipt }`.
 
@@ -204,7 +204,7 @@ A machine watch survives `/reload` and a graceful quit followed by reopening the
 
 ## Agent contract
 
-Reading a finished watch with `status` or `cancel` drops only that watch's queued terminal wake; `list` does not consume wakes, and already dispatched wakes still settle normally.
+Reading a finished watch with `status` or `cancel` drops only that watch's queued terminal wake; `list` does not consume wakes, and already dispatched wakes still settle normally. A machine watch that finished is the exception: both leave its queued state wakes in place, because each holds an instruction that the receipt doesn't show.
 
 - A message with several finished watches is several results. Look at each one.
 - Treat `contextRefs` as opaque pointers. Read a target only when the instruction requires it.

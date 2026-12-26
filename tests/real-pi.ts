@@ -37,6 +37,8 @@ export interface RealPi {
  * behavior under test belongs to Pi's agent loop rather than to pi-until.
  */
 export const startRealPi = async (options: {
+  /** Handlers Pi must run before pi-until's own. */
+  readonly before?: (pi: ExtensionAPI) => void;
   readonly extend?: (pi: ExtensionAPI, directory: string) => void;
   readonly responses: (directory: string) => FauxResponseStep[];
   readonly until?: PiUntilOptions;
@@ -51,6 +53,7 @@ export const startRealPi = async (options: {
     cwd: directory,
     extensionFactories: [
       (pi) => {
+        options.before?.(pi);
         piUntil(pi, {
           environment: {},
           handoff: false,
