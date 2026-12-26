@@ -65,6 +65,8 @@ export const unreadMembersOf = (
 
 export interface FollowUpMachineInput {
   readonly sessionBusy: boolean;
+  /** Sent before a reload and not started yet; Pi may still start it. */
+  readonly unstarted?: ActiveFollowUp;
 }
 
 export interface FollowUpContext {
@@ -155,7 +157,7 @@ const matchesActive = (context: FollowUpContext, id: string): boolean =>
   context.active?.id === id;
 
 /** One Pi message for these requests; only finished-watch wakes ride along. */
-const bundle = (
+export const bundle = (
   requests: readonly FollowUpRequest[]
 ): ActiveFollowUp | undefined => {
   const [first, ...rest] = requests;
@@ -333,6 +335,7 @@ export const createFollowUpMachine = (ports: FollowUpPorts) => {
     },
   }).createMachine({
     context: ({ input }) => ({
+      active: input.unstarted,
       compacting: false,
       queue: [],
       sessionBusy: input.sessionBusy,
@@ -459,6 +462,9 @@ export const createFollowUpMachine = (ports: FollowUpPorts) => {
       },
       routing: {
         always: ({ context }) => {
+          // Only a carried `unstarted` message is active here. Wait for it as
+          // for any other message Pi has not started.
+          if (context.active !== undefined) return { target: "startUncertain" };
           const [head, ...rest] = context.queue;
           if (head !== undefined && !(ports.isLive?.(head) ?? true)) {
             return { context: { queue: rest }, target: "routing" };

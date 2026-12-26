@@ -31,7 +31,7 @@ Node is `24.22.1` or newer. Maintainers and CI use npm `11.16.0` (the `packageMa
 - `src/check.ts` owns bounded shell execution and process-group termination.
 - `src/exit-hooks.ts` owns the process-wide signal/exit registry shared by duplicate package loads and SDK sessions. Signal hooks journal and stop checks; a host settles before publication, or the registry publishes before re-raising an unhandled signal. Signal-exit v3/v4 observers are not host handlers. Keep the shared registry key and shape backward compatible; do not create parallel versioned registries.
 - `src/completion.ts` owns agent-wake versus notify-only routing.
-- `src/suspension.ts` owns the `pi-until-suspended` and `pi-until-resumed` session entries: suspend a watch to a value, parse it back at the boundary, keep the timeout anchored, and decide whether a starting process inherits quit work.
+- `src/suspension.ts` owns the `pi-until-suspended`, `pi-until-resumed` and `pi-until-wakes-sent` session entries: suspend a watch to a value, parse it back at the boundary, keep the timeout anchored, and decide whether a starting process inherits quit work.
 - `src/handoff.ts` owns private graceful-quit mailboxes, atomic successor claims, bounded event-driven waits, and same-session claim consumption.
 - `src/telemetry.ts` owns local JSONL usage events, condition hashes, and `/until-stats` summaries.
 - `extensions/pi-until.ts` owns Pi integration, receipts, UI status, reload and restart suspend/resume, and lifecycle cleanup.

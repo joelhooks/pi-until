@@ -173,6 +173,33 @@ export const journalSuspensionData = (data: SuspensionData) => ({
 
 export const RESUME_INTENDED_ENTRY_TYPE = "pi-until-resume-intended";
 
+/**
+ * Names the carried wakes a reload had already sent to Pi. They live in their
+ * own entry because the suspension entries are strict: an older reader drops
+ * a whole entry that has a field it does not know.
+ */
+export const SENT_WAKES_ENTRY_TYPE = "pi-until-wakes-sent";
+const sentWakesSchema = Type.Object(
+  { followUpIds: Type.Array(Type.String()), from: Type.String() },
+  { additionalProperties: true }
+);
+
+export const sentWakeIds = (
+  entries: readonly SessionEntry[],
+  from: string
+): ReadonlySet<string> => {
+  const ids = new Set<string>();
+  for (const entry of entries)
+    if (
+      entry.type === "custom" &&
+      entry.customType === SENT_WAKES_ENTRY_TYPE &&
+      Value.Check(sentWakesSchema, entry.data) &&
+      entry.data.from === from
+    )
+      for (const id of entry.data.followUpIds) ids.add(id);
+  return ids;
+};
+
 export const suspensionData = (
   watches: readonly PersistedWatch[],
   now: number,
@@ -180,7 +207,7 @@ export const suspensionData = (
   sessionId: string,
   terminalFollowUps: readonly PersistedTerminalFollowUp[] = []
 ): SuspensionData => ({
-  ...(reason === "quit" && terminalFollowUps.length > 0
+  ...(terminalFollowUps.length > 0
     ? { terminalFollowUps: [...terminalFollowUps] }
     : {}),
   reason,

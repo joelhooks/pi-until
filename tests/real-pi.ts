@@ -26,6 +26,8 @@ const PROVIDER = "pi-until-faux";
 export interface RealPi {
   readonly directory: string;
   readonly dispose: () => Promise<void>;
+  /** Errors Pi caught from the extension's handlers. */
+  readonly errors: readonly string[];
   readonly session: AgentSession;
 }
 
@@ -39,6 +41,7 @@ export const startRealPi = async (options: {
   readonly responses: (directory: string) => FauxResponseStep[];
   readonly until?: PiUntilOptions;
 }): Promise<RealPi> => {
+  const errors: string[] = [];
   const directory = mkdtempSync(join(tmpdir(), "pi-until-real-"));
   const settingsManager = SettingsManager.inMemory();
   const faux = createFauxCore({ provider: PROVIDER });
@@ -94,7 +97,13 @@ export const startRealPi = async (options: {
     sessionManager: SessionManager.inMemory(directory),
     settingsManager,
   });
-  await session.bindExtensions({ mode: "rpc" });
+  // Pi emits session_start after a reload only if the host bound something.
+  await session.bindExtensions({
+    mode: "rpc",
+    onError: ({ error, event }) => {
+      errors.push(`${event}: ${error}`);
+    },
+  });
   return {
     directory,
     dispose: async () => {
@@ -105,6 +114,7 @@ export const startRealPi = async (options: {
       session.dispose();
       rmSync(directory, { force: true, recursive: true });
     },
+    errors,
     session,
   };
 };
